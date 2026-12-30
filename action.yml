@@ -42,12 +42,7 @@ runs:
           npm --prefix "${{ github.action_path }}" install --no-audit --no-fund --silent
           npm --prefix "${{ github.action_path }}" run build --silent
         fi
-        BASE_ARGS=()
-        [ -n "$ACG_BASE" ] && BASE_ARGS+=("--baseline" "$ACG_BASE")
-        if [ -n "$ACG_SARIF" ]; then
-          node "${{ github.action_path }}/dist/cli.js" scan "$ACG_PATH" --format sarif --fail-on "$ACG_FAIL" "${BASE_ARGS[@]}" -o "$ACG_SARIF" || EXIT_CODE=$?
-          node "${{ github.action_path }}/dist/cli.js" scan "$ACG_PATH" --format "$ACG_FMT" --fail-on "$ACG_FAIL" "${BASE_ARGS[@]}"
-          exit "${EXIT_CODE:-0}"
-        else
-          node "${{ github.action_path }}/dist/cli.js" scan "$ACG_PATH" --format "$ACG_FMT" --fail-on "$ACG_FAIL" "${BASE_ARGS[@]}"
-        fi
+        ARGS=("scan" "$ACG_PATH" "--format" "$ACG_FMT" "--fail-on" "$ACG_FAIL")
+        [ -n "$ACG_BASE" ] && ARGS+=("--baseline" "$ACG_BASE")
+        [ -n "$ACG_SARIF" ] && ARGS+=("--sarif-out" "$ACG_SARIF")
+        node "${{ github.action_path }}/dist/cli.js" "${ARGS[@]}"

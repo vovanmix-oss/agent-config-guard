@@ -1,6 +1,8 @@
 #!/usr/bin/env node
+import { realpathSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { sarifToGitHubAnnotations, serializeJUnit } from 'ci-report-kit';
 import { guardResultToJUnit, guardResultToSarif } from './scanner.js';
 import type { GuardBaseline } from './types.js';
@@ -9,9 +11,13 @@ import { createBaselineFromResult, scanWorkspaceDirectory } from './workspace.js
 const HELP = `agent-config-guard — Static security, hook-injection & OPSEC scanner for AI coding configs
 
 Usage:
-  agent-config-guard scan [dir-or-file] [--format text|json|sarif|junit|github] [--fail-on error|warning|note] [--baseline .agent-guard-baseline.json] [--no-opsec] [-o <out>]
+  agent-config-guard scan [dir-or-file] [--format text|json|sarif|junit|github] [--fail-on error|warning|note] [--baseline .agent-guard-baseline.json] [--sarif-out <report.sarif>] [--no-opsec] [-o <out>]
   agent-config-guard baseline [dir-or-file] [-o .agent-guard-baseline.json]
 `;
+
+const VALUE_FLAGS = new Set(['--format', '--fail-on', '--baseline', '--sarif-out', '-o', '--output']);
+const VALID_FORMATS = new Set(['text', 'json', 'sarif', 'junit', 'github']);
+const VALID_FAIL_ON = new Set(['error', 'warning', 'note']);
 
 export async function runCli(argv: string[]): Promise<number> {
   if (argv.includes('--help') || argv.includes('-h')) {
@@ -23,14 +29,19 @@ export async function runCli(argv: string[]): Promise<number> {
   const args = argv[0] === cmd ? argv.slice(1) : argv;
   const positional = args.filter((a, idx) => {
     if (a.startsWith('-')) return false;
-    const prev = idx > 0 ? args[idx - 1] : '';
-    return prev !== '--format' && prev !== '--fail-on' && prev !== '--baseline' && prev !== '-o' && prev !== '--output';
+    const prev = idx > 0 ? args[idx - 1]! : '';
+    return !VALUE_FLAGS.has(prev);
   });
   const target = positional[0] ?? '.';
 
   const getFlag = (name: string): string | undefined => {
     const idx = args.indexOf(name);
-    return idx !== -1 ? args[idx + 1] : undefined;
+    if (idx === -1) return undefined;
+    const val = args[idx + 1];
+    if (val === undefined || val.startsWith('-')) {
+      throw new Error(`Flag ${name} requires a value`);
+    }
+    return val;
   };
 
   try {
@@ -48,8 +59,18 @@ export async function runCli(argv: string[]): Promise<number> {
     }
 
     if (cmd === 'scan') {
-      const failOn = (getFlag('--fail-on') as 'error' | 'warning' | 'note' | undefined) ?? 'error';
+      const rawFailOn = getFlag('--fail-on') ?? 'error';
+      if (!VALID_FAIL_ON.has(rawFailOn)) {
+        throw new Error(`Invalid --fail-on "${rawFailOn}"; expected error, warning, or note`);
+      }
+      const failOn = rawFailOn as 'error' | 'warning' | 'note';
+
       const format = getFlag('--format') ?? 'text';
+      if (!VALID_FORMATS.has(format)) {
+        throw new Error(`Invalid --format "${format}"; expected text, json, sarif, junit, or github`);
+      }
+
+      const sarifOutPath = getFlag('--sarif-out');
       let baseline: GuardBaseline | undefined;
       const basePath = getFlag('--baseline');
       if (basePath) {
@@ -57,8 +78,13 @@ export async function runCli(argv: string[]): Promise<number> {
       }
 
       const res = await scanWorkspaceDirectory(target, { checkOpsec, failOn, baseline });
-      let rendered = '';
+      if (sarifOutPath) {
+        const sarifJson = JSON.stringify(guardResultToSarif(res), null, 2) + '\n';
+        await mkdir(dirname(sarifOutPath), { recursive: true });
+        await writeFile(sarifOutPath, sarifJson, 'utf8');
+      }
 
+      let rendered = '';
       if (format === 'json') {
         rendered = JSON.stringify(res, null, 2) + '\n';
       } else if (format === 'sarif') {
@@ -96,7 +122,16 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+function isDirectCliExecution(metaUrl: string, argv1: string | undefined): boolean {
+  if (!argv1) return false;
+  try {
+    return realpathSync(fileURLToPath(metaUrl)) === realpathSync(resolve(argv1));
+  } catch {
+    return metaUrl === pathToFileURL(resolve(argv1)).href;
+  }
+}
+
+if (isDirectCliExecution(import.meta.url, process.argv[1])) {
   runCli(process.argv.slice(2)).then((code) => {
     process.exitCode = code;
   });
