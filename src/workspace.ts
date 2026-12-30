@@ -3,6 +3,8 @@ import { join, relative } from 'node:path';
 import { scanAgentConfigFiles, type VirtualFile } from './scanner.js';
 import type { GuardBaseline, GuardScanOptions, GuardScanResult } from './types.js';
 
+export const MAX_SCAN_FILE_BYTES = 2 * 1024 * 1024;
+
 const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', 'coverage', '.next', '.svelte-kit', 'vendor']);
 
 const AGENT_FILE_NAMES = new Set([
@@ -46,6 +48,11 @@ export function isTargetAgentFile(relPosixPath: string): boolean {
 export async function discoverAgentFiles(targetPath: string): Promise<{ rootDir: string; files: VirtualFile[] }> {
   const info = await stat(targetPath);
   if (info.isFile()) {
+    if (info.size > MAX_SCAN_FILE_BYTES) {
+      throw new RangeError(
+        `Target file "${targetPath}" (${info.size} bytes) exceeds maximum scan size (${MAX_SCAN_FILE_BYTES} bytes)`,
+      );
+    }
     const content = await readFile(targetPath, 'utf8');
     return { rootDir: join(targetPath, '..'), files: [{ path: targetPath, content }] };
   }
@@ -64,7 +71,7 @@ export async function discoverAgentFiles(targetPath: string): Promise<{ rootDir:
         const rel = relative(targetPath, abs).replace(/\\/g, '/');
         if (isTargetAgentFile(rel)) {
           const fileStat = await stat(abs);
-          if (fileStat.size <= 2 * 1024 * 1024) {
+          if (fileStat.size <= MAX_SCAN_FILE_BYTES) {
             const content = await readFile(abs, 'utf8');
             discovered.push({ path: rel, content });
           }
