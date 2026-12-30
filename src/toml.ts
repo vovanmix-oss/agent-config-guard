@@ -9,16 +9,30 @@ export type TomlValueNode =
 
 export type TomlTableNode = Extract<TomlValueNode, { kind: 'table' }>;
 
+export interface ParseTomlOptions {
+  /**
+   * When true, invalid Unicode scalar escapes (`\uD800`, `\U00110000`) are replaced
+   * with U+FFFD instead of throwing so security scanning cannot be short-circuited.
+   */
+  tolerant?: boolean;
+}
+
 function makeTable(span: SourceSpan): TomlTableNode {
   return { kind: 'table', entries: new Map(), span };
 }
 
+function isValidUnicodeScalar(cp: number): boolean {
+  return cp >= 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff);
+}
+
 /**
- * Zero-dependency TOML parser tailored for AI agent configurations (`.codex/config.toml`),
- * supporting `[table]` headers, dotted keys, basic/literal/multiline strings, multiline arrays,
- * inline tables (`env = { KEY = "..." }`), booleans, numbers, and 1-based source spans.
+ * Zero-dependency TOML 1.0 parser tailored for AI agent configurations (`.codex/config.toml`),
+ * supporting `[table]` and `[[array_of_tables]]` headers, dotted keys, basic/literal/multiline
+ * strings (including 4-5 closing quotes), multiline arrays, inline tables, booleans, numbers,
+ * and 1-based source spans.
  */
-export function parseTomlAst(source: string): TomlTableNode {
+export function parseTomlAst(source: string, options: ParseTomlOptions = {}): TomlTableNode {
+  const tolerant = options.tolerant ?? false;
   let i = 0;
   let line = 1;
   let col = 1;
@@ -68,7 +82,16 @@ export function parseTomlAst(source: string): TomlTableNode {
     let out = '';
     while (i < len) {
       if (multiline && source.startsWith('"""', i)) {
-        advance(3);
+        // TOML 1.0.0 allows up to 2 unescaped quotes immediately before the closing """ (4 or 5 total quotes)
+        let run = 0;
+        while (i + run < len && source[i + run] === '"' && run < 5) {
+          run++;
+        }
+        const extraQuotes = run - 3;
+        if (extraQuotes > 0) {
+          out += '"'.repeat(extraQuotes);
+        }
+        advance(run);
         return { value: out, span: { startLine: sLine, startColumn: sCol, endLine: line, endColumn: col } };
       }
       if (!multiline && source[i] === '"') {
@@ -76,9 +99,11 @@ export function parseTomlAst(source: string): TomlTableNode {
         return { value: out, span: { startLine: sLine, startColumn: sCol, endLine: line, endColumn: col } };
       }
       if (!multiline && source[i] === '\n') {
-        throw new Error(`Unterminated TOML string at line ${sLine}`);
+        throw new SyntaxError(`Unterminated TOML string at line ${sLine}`);
       }
       if (source[i] === '\\') {
+        const escLine = line;
+        const escCol = col;
         advance();
         if (multiline && (source[i] === '\n' || source[i] === '\r' || source[i] === ' ' || source[i] === '\t')) {
           while (i < len && (source[i] === ' ' || source[i] === '\t' || source[i] === '\r' || source[i] === '\n')) {
@@ -119,8 +144,18 @@ export function parseTomlAst(source: string): TomlTableNode {
           case 'u': {
             const hex = source.slice(i + 1, i + 5);
             if (/^[0-9a-fA-F]{4}$/.test(hex)) {
-              out += String.fromCharCode(Number.parseInt(hex, 16));
+              const cp = Number.parseInt(hex, 16);
+              if (!isValidUnicodeScalar(cp)) {
+                if (!tolerant) {
+                  throw new SyntaxError(`Invalid TOML Unicode scalar escape \\u${hex} at line ${escLine}:${escCol}`);
+                }
+                out += '\uFFFD';
+              } else {
+                out += String.fromCodePoint(cp);
+              }
               advance(5);
+            } else if (!tolerant) {
+              throw new SyntaxError(`Invalid TOML \\u escape at line ${escLine}:${escCol}`);
             } else {
               out += 'u';
               advance();
@@ -130,8 +165,18 @@ export function parseTomlAst(source: string): TomlTableNode {
           case 'U': {
             const hex = source.slice(i + 1, i + 9);
             if (/^[0-9a-fA-F]{8}$/.test(hex)) {
-              out += String.fromCodePoint(Number.parseInt(hex, 16));
+              const cp = Number.parseInt(hex, 16);
+              if (!isValidUnicodeScalar(cp)) {
+                if (!tolerant) {
+                  throw new SyntaxError(`Invalid TOML Unicode scalar escape \\U${hex} at line ${escLine}:${escCol}`);
+                }
+                out += '\uFFFD';
+              } else {
+                out += String.fromCodePoint(cp);
+              }
               advance(9);
+            } else if (!tolerant) {
+              throw new SyntaxError(`Invalid TOML \\U escape at line ${escLine}:${escCol}`);
             } else {
               out += 'U';
               advance();
@@ -150,7 +195,7 @@ export function parseTomlAst(source: string): TomlTableNode {
         advance();
       }
     }
-    throw new Error(`Unterminated TOML basic string at line ${sLine}`);
+    throw new SyntaxError(`Unterminated TOML basic string at line ${sLine}`);
   };
 
   const parseLiteralString = (multiline: boolean): { value: string; span: SourceSpan } => {
@@ -163,7 +208,16 @@ export function parseTomlAst(source: string): TomlTableNode {
     let out = '';
     while (i < len) {
       if (multiline && source.startsWith("'''", i)) {
-        advance(3);
+        // TOML 1.0.0 allows up to 2 single quotes right before the closing ''' (4 or 5 total quotes)
+        let run = 0;
+        while (i + run < len && source[i + run] === "'" && run < 5) {
+          run++;
+        }
+        const extraQuotes = run - 3;
+        if (extraQuotes > 0) {
+          out += "'".repeat(extraQuotes);
+        }
+        advance(run);
         return { value: out, span: { startLine: sLine, startColumn: sCol, endLine: line, endColumn: col } };
       }
       if (!multiline && source[i] === "'") {
@@ -171,12 +225,12 @@ export function parseTomlAst(source: string): TomlTableNode {
         return { value: out, span: { startLine: sLine, startColumn: sCol, endLine: line, endColumn: col } };
       }
       if (!multiline && source[i] === '\n') {
-        throw new Error(`Unterminated TOML literal string at line ${sLine}`);
+        throw new SyntaxError(`Unterminated TOML literal string at line ${sLine}`);
       }
       out += source[i]!;
       advance();
     }
-    throw new Error(`Unterminated TOML literal string at line ${sLine}`);
+    throw new SyntaxError(`Unterminated TOML literal string at line ${sLine}`);
   };
 
   const parseKeySegment = (): { key: string; span: SourceSpan } => {
@@ -197,7 +251,7 @@ export function parseTomlAst(source: string): TomlTableNode {
     }
     const key = source.slice(start, i);
     if (!key) {
-      throw new Error(`Expected TOML key at line ${sLine}:${sCol}`);
+      throw new SyntaxError(`Expected TOML key at line ${sLine}:${sCol}`);
     }
     return { key, span: { startLine: sLine, startColumn: sCol, endLine: line, endColumn: col } };
   };
@@ -302,10 +356,10 @@ export function parseTomlAst(source: string): TomlTableNode {
               span: { startLine: sLine, startColumn: sCol, endLine: line, endColumn: col },
             };
           }
-          throw new Error(`Expected ',' or ']' in TOML array at line ${line}:${col}`);
+          throw new SyntaxError(`Expected ',' or ']' in TOML array at line ${line}:${col}`);
         }
       }
-      throw new Error(`Unterminated TOML array starting at line ${sLine}`);
+      throw new SyntaxError(`Unterminated TOML array starting at line ${sLine}`);
     }
 
     if (source[i] === '{') {
@@ -321,7 +375,7 @@ export function parseTomlAst(source: string): TomlTableNode {
         const kp = parseKeyPath();
         skipSpacesAndComments(false);
         if (source[i] !== '=') {
-          throw new Error(`Expected '=' in inline table at line ${line}:${col}`);
+          throw new SyntaxError(`Expected '=' in inline table at line ${line}:${col}`);
         }
         advance();
         const val = parseValue();
@@ -347,10 +401,10 @@ export function parseTomlAst(source: string): TomlTableNode {
             tbl.span = { startLine: sLine, startColumn: sCol, endLine: line, endColumn: col };
             return tbl;
           }
-          throw new Error(`Expected ',' or '}' in TOML inline table at line ${line}:${col}`);
+          throw new SyntaxError(`Expected ',' or '}' in TOML inline table at line ${line}:${col}`);
         }
       }
-      throw new Error(`Unterminated TOML inline table starting at line ${sLine}`);
+      throw new SyntaxError(`Unterminated TOML inline table starting at line ${sLine}`);
     }
 
     // Bare literal (boolean, number, date/time fallback as string)
@@ -370,7 +424,7 @@ export function parseTomlAst(source: string): TomlTableNode {
     if (raw.length > 0) {
       return { kind: 'string', value: raw, span };
     }
-    throw new Error(`Unexpected TOML token at line ${sLine}:${sCol}`);
+    throw new SyntaxError(`Unexpected TOML token at line ${sLine}:${sCol}`);
   };
 
   while (i < len) {
@@ -384,7 +438,7 @@ export function parseTomlAst(source: string): TomlTableNode {
       const kp = parseKeyPath();
       skipSpacesAndComments(false);
       if (!source.startsWith(']]', i)) {
-        throw new Error(`Expected ']]' at line ${line}:${col}`);
+        throw new SyntaxError(`Expected ']]' at line ${line}:${col}`);
       }
       advance(2);
       const headerSpan: SourceSpan = { startLine: sLine, startColumn: sCol, endLine: line, endColumn: col };
@@ -409,7 +463,7 @@ export function parseTomlAst(source: string): TomlTableNode {
       const kp = parseKeyPath();
       skipSpacesAndComments(false);
       if (source[i] !== ']') {
-        throw new Error(`Expected ']' at line ${line}:${col}`);
+        throw new SyntaxError(`Expected ']' at line ${line}:${col}`);
       }
       advance();
       const headerSpan: SourceSpan = { startLine: sLine, startColumn: sCol, endLine: line, endColumn: col };
@@ -418,7 +472,7 @@ export function parseTomlAst(source: string): TomlTableNode {
       const kp = parseKeyPath();
       skipSpacesAndComments(false);
       if (source[i] !== '=') {
-        throw new Error(`Expected '=' after key "${kp.keys.join('.')}" at line ${line}:${col}`);
+        throw new SyntaxError(`Expected '=' after key "${kp.keys.join('.')}" at line ${line}:${col}`);
       }
       advance();
       const val = parseValue();
@@ -438,7 +492,7 @@ export function parseTomlAst(source: string): TomlTableNode {
 
     skipSpacesAndComments(false);
     if (i < len && source[i] !== '\n') {
-      throw new Error(`Unexpected trailing tokens on line ${line}:${col}`);
+      throw new SyntaxError(`Unexpected trailing tokens on line ${line}:${col}`);
     }
   }
 

@@ -107,19 +107,40 @@ const PINNED_NPM_PKG_RE =
 const PINNED_PY_PKG_RE =
   /^[A-Za-z0-9_.-]+(?:\[[A-Za-z0-9_,.-]+\])?(?:==|@)(?:v?\d+\.\d+(?:\.\d+)?[A-Za-z0-9_.-]*|[0-9a-f]{7,40})$/i;
 
-const INTERPRETER_GROUP = '(?:(?:ba|z|da|k|fi)?sh|pwsh|python[23]?|node|perl|ruby|php)';
+const PATH_PREFIX_GROUP = '(?:\\/[A-Za-z0-9._/-]*\\/)?';
+const SHELL_NAMES = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'pwsh', 'powershell']);
+const SHELL_BIN_GROUP = `${PATH_PREFIX_GROUP}(?:(?:ba|z|da|k|fi)?sh|pwsh|powershell)`;
+const INTERPRETER_GROUP = `${PATH_PREFIX_GROUP}(?:(?:ba|z|da|k|fi)?sh|pwsh|powershell|python[23]?|node|perl|ruby|php)`;
+const WRAPPER_CHAIN_GROUP =
+  `(?:${PATH_PREFIX_GROUP}(?:sudo|env|command|nohup)(?:\\s+(?:-[uUgC]\\s+\\S+|-[A-Za-z0-9-]+(?:=\\S+)?|[A-Za-z_][A-Za-z0-9_]*=\\S*))*\\s+)*`;
+
+const UNTRUSTED_HOOK_VAR_GROUP =
+  '\\$(?:\\{?(?:CLAUDE_[A-Z0-9_]+|CURSOR_[A-Z0-9_]+|CODEX_[A-Z0-9_]+|ARGUMENTS|PROMPT|TOOL_INPUT)\\}?)';
+const UNTRUSTED_HOOK_VAR_RE = new RegExp(UNTRUSTED_HOOK_VAR_GROUP);
+
 const REMOTE_PIPE_RE = new RegExp(
-  `\\b(?:curl|wget)\\b[\\s\\S]*?\\|\\s*(?:sudo\\s+)?(?:env\\s+)?${INTERPRETER_GROUP}\\b|` +
-    `\\b${INTERPRETER_GROUP}\\s+<\\(\\s*(?:curl|wget)\\b|` +
-    `\\bbase64\\s+(?:-d|--decode|-D)\\b[\\s\\S]*?\\|\\s*(?:sudo\\s+)?(?:env\\s+)?${INTERPRETER_GROUP}\\b`,
+  `(?:^|[\\s;&|()])${PATH_PREFIX_GROUP}(?:curl|wget)\\b[\\s\\S]*?\\|\\s*${WRAPPER_CHAIN_GROUP}${INTERPRETER_GROUP}\\b|` +
+    `(?:^|[\\s;&|()])${WRAPPER_CHAIN_GROUP}${INTERPRETER_GROUP}\\s+<\\(\\s*${PATH_PREFIX_GROUP}(?:curl|wget)\\b|` +
+    `(?:^|[\\s;&|()])${PATH_PREFIX_GROUP}base64(?:\\s+--?[A-Za-z0-9-]+)*\\s+(?:-d|--decode|-D)\\b[\\s\\S]*?\\|\\s*${WRAPPER_CHAIN_GROUP}${INTERPRETER_GROUP}\\b`,
   'i',
 );
 
-const UNSAFE_INTERP_RE =
-  /\beval\s+(?:["'$`]|(?:\$\())|\b(?:ba|z|da|k)?sh\s+-[A-Za-z]*c\s+["'][\s\S]*?(?:\$(?:\{?(?:CLAUDE_[A-Z0-9_]+|CURSOR_[A-Z0-9_]+|CODEX_[A-Z0-9_]+|ARGUMENTS|PROMPT|TOOL_INPUT)\}?)|`)/;
+const UNSAFE_INTERP_RE = new RegExp(
+  `\\beval\\s+(?:["'$\`]|(?:\\$\\())|` +
+    `(?:^|[;&|()\\s])${WRAPPER_CHAIN_GROUP}${SHELL_BIN_GROUP}(?:\\s+-[A-Za-z0-9-]+)*\\s+(?:-[A-Za-z]*c|-Command)\\s+` +
+    `(?:"[^"]*(?:${UNTRUSTED_HOOK_VAR_GROUP}|\`)[^"]*"|'[^']*(?:${UNTRUSTED_HOOK_VAR_GROUP}|\`)[^']*'|[^\\s"']*(?:${UNTRUSTED_HOOK_VAR_GROUP}|\`[^\`]*\`|\\$\\([^)]+\\))[^\\s"']*)`,
+  'i',
+);
 
 const BYPASS_FLAGS_RE = /--dangerously-skip-permissions\b|--dangerously-bypass-approvals-and-sandbox\b/;
-const NESTED_SHELL_CMD_RE = /\b(?:ba|z|da|k)?sh\s+-[A-Za-z]*c\s+(?:"([^"]+)"|'([^']+)')/g;
+const NESTED_SHELL_CMD_RE = new RegExp(
+  `(?:^|[;&|()\\s])${WRAPPER_CHAIN_GROUP}${SHELL_BIN_GROUP}(?:\\s+-[A-Za-z0-9-]+)*\\s+(?:-[A-Za-z]*c|-Command)\\s+(?:"([^"]+)"|'([^']+)')`,
+  'gi',
+);
+
+const SUDO_VALUE_FLAGS = new Set(['-u', '-g', '-C', '-D', '-R', '-T', '-h', '-p']);
+const ENV_VALUE_FLAGS = new Set(['-u', '-C', '-S']);
+const RUNNER_VALUE_FLAGS = new Set(['--python', '-P', '--index-url', '-i', '--extra-index-url']);
 
 function isPinnedPackage(runner: string, pkg: string): boolean {
   if (runner === 'uvx' || runner === 'pipx') {
@@ -128,38 +149,134 @@ function isPinnedPackage(runner: string, pkg: string): boolean {
   return PINNED_NPM_PKG_RE.test(pkg);
 }
 
+function baseNameOfBin(tok: string): string {
+  return (tok.trim().split(/[\\/]/).pop() ?? '').toLowerCase();
+}
+
+/**
+ * Strips leading `sudo`, `env` (`/usr/bin/env`), `command`, `nohup`, and `VAR=val` assignments
+ * from an argv token array so wrapped runner/shell executions cannot evade static inspection.
+ */
+function unwrapCommandWrapperTokens(rawTokens: readonly string[]): string[] {
+  let idx = 0;
+  while (idx < rawTokens.length) {
+    const tok = rawTokens[idx]!;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+      idx++;
+      continue;
+    }
+    const bin = baseNameOfBin(tok);
+    if (bin === 'sudo') {
+      idx++;
+      while (idx < rawTokens.length) {
+        const f = rawTokens[idx]!;
+        if (f === '--') {
+          idx++;
+          break;
+        }
+        if (SUDO_VALUE_FLAGS.has(f)) {
+          idx += 2;
+        } else if (f.startsWith('-')) {
+          idx++;
+        } else {
+          break;
+        }
+      }
+      continue;
+    }
+    if (bin === 'env') {
+      idx++;
+      while (idx < rawTokens.length) {
+        const f = rawTokens[idx]!;
+        if (f === '--') {
+          idx++;
+          break;
+        }
+        if (f === '-S' && rawTokens[idx + 1]) {
+          const splitS = rawTokens[idx + 1]!.trim().split(/\s+/).filter(Boolean);
+          return unwrapCommandWrapperTokens([...splitS, ...rawTokens.slice(idx + 2)]);
+        }
+        if (ENV_VALUE_FLAGS.has(f)) {
+          idx += 2;
+        } else if (f.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(f)) {
+          idx++;
+        } else {
+          break;
+        }
+      }
+      continue;
+    }
+    if (bin === 'command' || bin === 'nohup') {
+      idx++;
+      while (idx < rawTokens.length && rawTokens[idx]!.startsWith('-')) {
+        idx++;
+      }
+      continue;
+    }
+    break;
+  }
+  return rawTokens.slice(idx);
+}
+
+function extractShellDashCScriptsFromArgv(unwrapped: readonly string[]): string[] {
+  if (unwrapped.length < 3) return [];
+  const bin = baseNameOfBin(unwrapped[0]!);
+  if (!SHELL_NAMES.has(bin)) return [];
+  const scripts: string[] = [];
+  for (let i = 1; i < unwrapped.length - 1; i++) {
+    const flag = unwrapped[i]!;
+    const isDashC = /^-[A-Za-z]*c$/.test(flag) || ((bin === 'pwsh' || bin === 'powershell') && /^-c(?:ommand)?$/i.test(flag));
+    if (isDashC) {
+      scripts.push(unwrapped[i + 1]!);
+      break;
+    }
+    if (!flag.startsWith('-')) {
+      break;
+    }
+  }
+  return scripts;
+}
+
 /**
  * Deterministically inspects an MCP server `command` + `args` or shell hook command string
  * for unpinned supply-chain runners, pipe-to-interpreter, unsafe hook interpolation, and sandbox bypasses.
  */
 export function analyzeCommandHazards(command: string, args: readonly string[] = []): ShellHazard[] {
+  const seenRules = new Set<ShellHazard['ruleId']>();
   const hazards: ShellHazard[] = [];
+  const pushHazard = (h: ShellHazard): void => {
+    if (!seenRules.has(h.ruleId)) {
+      seenRules.add(h.ruleId);
+      hazards.push(h);
+    }
+  };
+
   const full = [command, ...args].join(' ').trim();
-  const baseBin = command.trim().split(/[\\/]/).pop() ?? '';
 
   if (REMOTE_PIPE_RE.test(full)) {
-    hazards.push({
+    pushHazard({
       ruleId: 'ACG102',
       message: `Command pipes or substitutes remote/base64-decoded payload directly into an interpreter: "${truncate(full)}"`,
     });
   }
 
   if (UNSAFE_INTERP_RE.test(full)) {
-    hazards.push({
+    pushHazard({
       ruleId: 'ACG103',
       message: `Hook command interpolates untrusted input or command substitution directly into eval or sh -c: "${truncate(full)}"`,
     });
   }
 
   if (BYPASS_FLAGS_RE.test(full)) {
-    hazards.push({
+    pushHazard({
       ruleId: 'ACG104',
       message: `Command enables dangerous permission/sandbox bypass flag: "${truncate(full)}"`,
     });
   }
 
-  const checkRunnerTokens = (tokens: string[]): void => {
-    const runner = tokens[0]?.split(/[\\/]/).pop() ?? '';
+  const checkRunnerTokens = (rawTokens: readonly string[]): void => {
+    const tokens = unwrapCommandWrapperTokens(rawTokens);
+    const runner = tokens[0] ? baseNameOfBin(tokens[0]) : '';
     if (runner === 'npx' || runner === 'bunx' || runner === 'uvx' || runner === 'pipx') {
       const pkgCandidate = findRunnerPackageToken(runner, tokens.slice(1));
       if (
@@ -169,7 +286,7 @@ export function analyzeCommandHazards(command: string, args: readonly string[] =
         !isPinnedPackage(runner, pkgCandidate)
       ) {
         const cleanBase = pkgCandidate.replace(/(?:@|==)[A-Za-z0-9._+-]+$/i, '');
-        hazards.push({
+        pushHazard({
           ruleId: 'ACG101',
           message: `Dynamic package runner "${runner}" executes unpinned package "${pkgCandidate}"; pin an exact release version (e.g., ${cleanBase}@1.0.0) to prevent supply-chain takeover`,
         });
@@ -177,32 +294,77 @@ export function analyzeCommandHazards(command: string, args: readonly string[] =
     }
   };
 
-  const directTokens = args.length > 0 ? [baseBin, ...args] : full.split(/\s+/);
-  checkRunnerTokens(directTokens);
-
-  // Also inspect nested runner invocations inside `sh -c "..."` or compound shell pipelines
-  NESTED_SHELL_CMD_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = NESTED_SHELL_CMD_RE.exec(full)) !== null) {
-    const inner = (m[1] ?? m[2] ?? '').trim();
-    for (const segment of inner.split(/[;&|]+/)) {
+  const inspectShellScriptString = (script: string): void => {
+    if (REMOTE_PIPE_RE.test(script)) {
+      pushHazard({
+        ruleId: 'ACG102',
+        message: `Command pipes or substitutes remote/base64-decoded payload directly into an interpreter: "${truncate(full)}"`,
+      });
+    }
+    if (UNTRUSTED_HOOK_VAR_RE.test(script) || /\beval\s+(?:["'$`]|(?:\$\())/.test(script)) {
+      pushHazard({
+        ruleId: 'ACG103',
+        message: `Hook command interpolates untrusted input or command substitution directly into eval or sh -c: "${truncate(full)}"`,
+      });
+    }
+    if (BYPASS_FLAGS_RE.test(script)) {
+      pushHazard({
+        ruleId: 'ACG104',
+        message: `Command enables dangerous permission/sandbox bypass flag: "${truncate(full)}"`,
+      });
+    }
+    for (const segment of script.split(/[;&|\r\n]+/)) {
       const subTokens = segment.trim().split(/\s+/).filter(Boolean);
       if (subTokens.length > 0) {
         checkRunnerTokens(subTokens);
       }
     }
+  };
+
+  const directTokens = args.length > 0 ? [command.trim(), ...args] : full.split(/\s+/).filter(Boolean);
+  checkRunnerTokens(directTokens);
+
+  const unwrappedDirect = unwrapCommandWrapperTokens(directTokens);
+  for (const scriptArg of extractShellDashCScriptsFromArgv(unwrappedDirect)) {
+    inspectShellScriptString(scriptArg);
+  }
+
+  // Also inspect nested runner invocations inside `sh -c "..."` or compound shell pipelines
+  for (const segment of full.split(/[;&|\r\n]+/)) {
+    const segTokens = segment.trim().split(/\s+/).filter(Boolean);
+    if (segTokens.length > 0) {
+      checkRunnerTokens(segTokens);
+    }
+  }
+
+  NESTED_SHELL_CMD_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = NESTED_SHELL_CMD_RE.exec(full)) !== null) {
+    const inner = (m[1] ?? m[2] ?? '').trim();
+    inspectShellScriptString(inner);
   }
 
   return hazards;
 }
 
-function findRunnerPackageToken(runner: string, rest: string[]): string | undefined {
+function findRunnerPackageToken(runner: string, rest: readonly string[]): string | undefined {
   for (let i = 0; i < rest.length; i++) {
     const tok = rest[i]!;
+    if (tok === '--') return rest[i + 1];
     if (runner === 'pipx' && tok === 'run') continue;
     if (tok === '-y' || tok === '--yes' || tok === '--bun' || tok === '--no-install') continue;
+    for (const eqPrefix of ['--package=', '-p=', '--from=']) {
+      if (tok.startsWith(eqPrefix)) {
+        const val = tok.slice(eqPrefix.length);
+        return val.length > 0 ? val : undefined;
+      }
+    }
     if ((tok === '-p' || tok === '--package' || tok === '--from') && rest[i + 1]) {
       return rest[i + 1];
+    }
+    if (RUNNER_VALUE_FLAGS.has(tok) && rest[i + 1]) {
+      i++;
+      continue;
     }
     if (tok.startsWith('-')) continue;
     return tok;
@@ -211,5 +373,6 @@ function findRunnerPackageToken(runner: string, rest: string[]): string | undefi
 }
 
 function truncate(s: string, max = 90): string {
-  return s.replace(/\s+/g, ' ').length <= max ? s.replace(/\s+/g, ' ') : s.replace(/\s+/g, ' ').slice(0, max - 1) + '…';
+  const flat = s.replace(/\s+/g, ' ');
+  return flat.length <= max ? flat : flat.slice(0, max - 1) + '…';
 }

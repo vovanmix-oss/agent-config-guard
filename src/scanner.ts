@@ -19,12 +19,22 @@ export interface VirtualFile {
 const SENSITIVE_KEY_NAME_RE =
   /(?:api[_-]?key|secret|token|password|passwd|authorization|auth|credential|private[_-]?key)/i;
 
+// Keys whose value is an environment-variable NAME rather than a secret literal (e.g. OpenAI Codex `bearer_token_env_var = "MY_TOKEN"`)
+const ENV_VAR_NAME_POINTER_KEY_RE = /(?:^|_)(?:env_var|env_key|env_name)s?$|Env(?:Var|Key|Name)s?$/;
+const POSIX_ENV_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
 // Matches pure environment-variable interpolation (including optional auth scheme prefix and VS Code/Cursor ${env:VAR})
 const ENV_INTERPOLATION_RE =
-  /^(?:(?:[Bb]earer|[Tt]oken|[Bb]asic|[Aa]pi[Kk]ey)\s+)?(?:\$\{(?:env:)?[A-Za-z_][A-Za-z0-9_]*(?::-?(?:placeholder|changeme|none|null)?)?\}|\$[A-Z_][A-Z0-9_]*|%[A-Z_][A-Z0-9_]*%|<[^>]+>|\{\{[^}]+\}\})$/;
+  /^(?:(?:[Bb]earer|[Tt]oken|[Bb]asic|[Aa]pi[Kk]ey)\s+)?(?:\$\{(?:env:)?[A-Za-z_][A-Za-z0-9_]*(?::-?(?:placeholder|changeme|none|null)?)?\}|\$[A-Z_][A-Z0-9_]*|%[A-Z_][A-Z0-9_]*%|\{\{\s*[A-Za-z0-9_.-]+\s*\}\})$/;
 
 const PLACEHOLDER_VALUE_RE =
-  /^(?:your[_-].*|replace[_-].*|example.*|changeme|todo|xxx+|none|null|dummy|test[-_]?key)$/i;
+  /^(?:(?:bearer|token|basic|apikey)\s+)?(?:your[_-\s].*|replace[_-\s].*|insert[_-\s].*|enter[_-\s].*|paste[_-\s].*|example.*|changeme|todo|xxx+|none|null|dummy|placeholder.*|redacted|test[-_]?key|<(?:your|replace|insert|enter|paste|todo|changeme|example|placeholder|redacted)\b[^>]*>)$/i;
+
+// Case-sensitive screaming-snake template placeholder (e.g. "<GITHUB_TOKEN>" or "Bearer <API_KEY>", rejecting "<real-prod-password-123>")
+const ANGLE_UPPER_PLACEHOLDER_RE = /^(?:(?:[Bb]earer|[Tt]oken|[Bb]asic|[Aa]pi[Kk]ey)\s+)?<[A-Z][A-Z0-9_]{2,}>$/;
+
+// Official Unicode UTS #51 RGI_Emoji_Tag_Sequence subdivision flags (England, Scotland, Wales ONLY)
+const RGI_SUBDIVISION_FLAGS = new Set(['gbeng', 'gbsct', 'gbwls']);
 
 const PROVIDER_TOKEN_RE =
   /\bsk-ant-[A-Za-z0-9_-]{16,}\b|\bsk-(?:proj|svcacct|live)-[A-Za-z0-9_-]{16,}\b|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{24,}\b|\bgithub_pat_[A-Za-z0-9_]{24,}\b|\bglpat-[A-Za-z0-9_-]{20,}\b|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bxox[baprs]-[A-Za-z0-9-]{16,}\b|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g;
@@ -68,11 +78,21 @@ const SEVERITY_RANK: Record<GuardSeverity, number> = {
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]', '0.0.0.0']);
 
+function isHardcodedSecretEntry(key: string, val: string): boolean {
+  if (!SENSITIVE_KEY_NAME_RE.test(key)) return false;
+  const trimmed = val.trim();
+  if (ENV_VAR_NAME_POINTER_KEY_RE.test(key) && POSIX_ENV_IDENT_RE.test(trimmed)) {
+    return false;
+  }
+  return isHardcodedSecretValue(trimmed);
+}
+
 function isHardcodedSecretValue(val: string): boolean {
   const trimmed = val.trim();
   if (trimmed.length < 8) return false;
   if (ENV_INTERPOLATION_RE.test(trimmed)) return false;
   if (PLACEHOLDER_VALUE_RE.test(trimmed)) return false;
+  if (ANGLE_UPPER_PLACEHOLDER_RE.test(trimmed)) return false;
   return true;
 }
 
@@ -98,6 +118,7 @@ export function scanAgentConfigFiles(
 
   for (const file of files) {
     const relPath = normalizeArtifactUri(file.path, workspaceRoot);
+    const lowerPath = relPath.toLowerCase();
     scannedFiles.push(relPath);
 
     if (SENSITIVE_STATE_FILES_RE.test(relPath) && !disabled.has('ACG003')) {
@@ -118,7 +139,7 @@ export function scanAgentConfigFiles(
     }
 
     // 2. Scan Markdown / instruction files for hidden HTML comment prompt-injection/exfil directives
-    if (isInstructionFile(relPath) && !disabled.has('ACG202')) {
+    if (isInstructionFile(lowerPath) && !disabled.has('ACG202')) {
       HTML_COMMENT_RE.lastIndex = 0;
       let match: RegExpExecArray | null;
       while ((match = HTML_COMMENT_RE.exec(file.content)) !== null) {
@@ -136,13 +157,13 @@ export function scanAgentConfigFiles(
       }
     }
 
-    // 3. Scan JSON / JSONC MCP and agent settings files via AST
-    if (isJsonConfigFile(relPath)) {
+    // 3. Scan JSON / JSONC MCP and agent settings files via AST (with line-level fallback on malformed/templated syntax)
+    if (isJsonConfigFile(lowerPath)) {
       scanJsonAgentConfig(relPath, file.content, lines, disabled, rawFindings);
     }
 
-    // 4. Scan TOML configs (e.g., .codex/config.toml) via full TOML AST
-    if (relPath.endsWith('.toml')) {
+    // 4. Scan TOML configs (e.g., .codex/config.toml) via full TOML AST (with line-level fallback on malformed/templated syntax)
+    if (lowerPath.endsWith('.toml')) {
       scanTomlAgentConfig(relPath, file.content, lines, disabled, rawFindings);
     }
 
@@ -187,6 +208,53 @@ interface NormalizedMcpServerEntry {
   }>;
 }
 
+function inspectEndpointUrl(
+  rawUrlInput: string,
+  span: SourceSpan,
+  serverLabel: string,
+  relPath: string,
+  lines: string[],
+  disabled: Set<string>,
+  out: GuardFinding[],
+): void {
+  const rawUrl = rawUrlInput.trim();
+  if (!rawUrl || ENV_INTERPOLATION_RE.test(rawUrl) || ANGLE_UPPER_PLACEHOLDER_RE.test(rawUrl)) return;
+  try {
+    const parsed = new URL(rawUrl);
+    if ((parsed.password || parsed.username) && !disabled.has('ACG002')) {
+      addFinding(out, {
+        ruleId: 'ACG002',
+        file: relPath,
+        span,
+        message: `${serverLabel} embeds Basic-Auth credentials directly in URL`,
+        snippet: `${parsed.protocol}//***@${parsed.host}${parsed.pathname}`,
+      });
+    }
+    for (const [qk, qv] of parsed.searchParams.entries()) {
+      if (SENSITIVE_KEY_NAME_RE.test(qk) && qv && isHardcodedSecretValue(qv) && !disabled.has('ACG002')) {
+        addFinding(out, {
+          ruleId: 'ACG002',
+          file: relPath,
+          span,
+          message: `${serverLabel} embeds secret query parameter "${qk}" directly in URL`,
+          snippet: `${parsed.origin}${parsed.pathname}?${qk}=[REDACTED]`,
+        });
+      }
+    }
+    if (parsed.protocol === 'http:' && !LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()) && !disabled.has('ACG105')) {
+      addFinding(out, {
+        ruleId: 'ACG105',
+        file: relPath,
+        span,
+        message: `${serverLabel} connects over plaintext http:// to non-loopback host "${parsed.hostname}"`,
+        snippet: lines[span.startLine - 1]?.trim(),
+      });
+    }
+  } catch {
+    // ignore non-URL templates
+  }
+}
+
 function inspectNormalizedMcpServer(
   srv: NormalizedMcpServerEntry,
   relPath: string,
@@ -208,48 +276,14 @@ function inspectNormalizedMcpServer(
     }
   }
 
-  if (srv.url && !ENV_INTERPOLATION_RE.test(srv.url.value.trim())) {
-    const rawUrl = srv.url.value.trim();
-    try {
-      const parsed = new URL(rawUrl);
-      if ((parsed.password || parsed.username) && !disabled.has('ACG002')) {
-        addFinding(out, {
-          ruleId: 'ACG002',
-          file: relPath,
-          span: srv.url.span,
-          message: `MCP server "${srv.name}" embeds Basic-Auth credentials directly in URL`,
-          snippet: `${parsed.protocol}//***@${parsed.host}${parsed.pathname}`,
-        });
-      }
-      for (const [qk, qv] of parsed.searchParams.entries()) {
-        if (SENSITIVE_KEY_NAME_RE.test(qk) && qv && !ENV_INTERPOLATION_RE.test(qv) && !disabled.has('ACG002')) {
-          addFinding(out, {
-            ruleId: 'ACG002',
-            file: relPath,
-            span: srv.url.span,
-            message: `MCP server "${srv.name}" embeds secret query parameter "${qk}" directly in URL`,
-            snippet: `${parsed.origin}${parsed.pathname}?${qk}=[REDACTED]`,
-          });
-        }
-      }
-      if (parsed.protocol === 'http:' && !LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()) && !disabled.has('ACG105')) {
-        addFinding(out, {
-          ruleId: 'ACG105',
-          file: relPath,
-          span: srv.url.span,
-          message: `MCP server "${srv.name}" connects over plaintext http:// to non-loopback host "${parsed.hostname}"`,
-          snippet: lines[srv.url.span.startLine - 1]?.trim(),
-        });
-      }
-    } catch {
-      // ignore non-URL templates
-    }
+  if (srv.url) {
+    inspectEndpointUrl(srv.url.value, srv.url.span, `MCP server "${srv.name}"`, relPath, lines, disabled, out);
   }
 
   if (!disabled.has('ACG001')) {
     for (const secretMap of srv.secretMaps) {
       for (const entry of secretMap.entries) {
-        if (SENSITIVE_KEY_NAME_RE.test(entry.key) && isHardcodedSecretValue(entry.value)) {
+        if (isHardcodedSecretEntry(entry.key, entry.value)) {
           addFinding(out, {
             ruleId: 'ACG001',
             file: relPath,
@@ -274,6 +308,7 @@ function scanJsonAgentConfig(
   try {
     ast = parseJsoncAst(content);
   } catch {
+    scanFallbackConfigLines(relPath, lines, disabled, out);
     return;
   }
   if (ast.kind !== 'object') return;
@@ -408,6 +443,71 @@ function walkHookCommands(node: JsoncNode, onCommand: (cmd: string, span: Source
   }
 }
 
+function inspectTomlMcpServerTable(
+  srvName: string,
+  srvTbl: TomlTableNode,
+  containerName: string,
+  relPath: string,
+  lines: string[],
+  disabled: Set<string>,
+  out: GuardFinding[],
+): void {
+  const cmdEntry = srvTbl.entries.get('command');
+  const argsEntry = srvTbl.entries.get('args');
+  const urlEntry = srvTbl.entries.get('url') ?? srvTbl.entries.get('http_url') ?? srvTbl.entries.get('server_url');
+
+  const argStrings =
+    argsEntry && argsEntry.value.kind === 'array'
+      ? argsEntry.value.elements
+          .filter((e): e is Extract<typeof e, { kind: 'string' }> => e.kind === 'string')
+          .map((e) => e.value)
+      : [];
+
+  // Note: Codex `env_http_headers` maps header names to env-var NAMES, so we only inspect literal secret maps (`env`, `headers`, `http_headers`)
+  const secretMaps: NormalizedMcpServerEntry['secretMaps'] = [];
+  for (const mapName of ['env', 'headers', 'http_headers'] as const) {
+    const mapEntry = srvTbl.entries.get(mapName);
+    if (mapEntry && mapEntry.value.kind === 'table') {
+      const entries: Array<{ key: string; value: string; span: SourceSpan }> = [];
+      for (const [k, prop] of mapEntry.value.entries) {
+        if (prop.value.kind === 'string') {
+          entries.push({ key: k, value: prop.value.value, span: prop.span });
+        }
+      }
+      secretMaps.push({ mapName, entries });
+    }
+  }
+
+  // Also check direct secret fields on the server table (e.g. bearer_token = "...", api_key = "..."), excluding *_env_var pointers
+  const directSecrets: Array<{ key: string; value: string; span: SourceSpan }> = [];
+  for (const [k, prop] of srvTbl.entries) {
+    if (prop.value.kind === 'string' && isHardcodedSecretEntry(k, prop.value.value)) {
+      directSecrets.push({ key: k, value: prop.value.value, span: prop.span });
+    }
+  }
+  if (directSecrets.length > 0) {
+    secretMaps.push({ mapName: containerName, entries: directSecrets });
+  }
+
+  inspectNormalizedMcpServer(
+    {
+      name: srvName,
+      ...(cmdEntry && cmdEntry.value.kind === 'string'
+        ? { command: { value: cmdEntry.value.value, span: cmdEntry.span } }
+        : {}),
+      args: argStrings,
+      ...(urlEntry && urlEntry.value.kind === 'string'
+        ? { url: { value: urlEntry.value.value, span: urlEntry.value.span } }
+        : {}),
+      secretMaps,
+    },
+    relPath,
+    lines,
+    disabled,
+    out,
+  );
+}
+
 function scanTomlAgentConfig(
   relPath: string,
   content: string,
@@ -417,88 +517,62 @@ function scanTomlAgentConfig(
 ): void {
   let root: TomlTableNode;
   try {
-    root = parseTomlAst(content);
+    root = parseTomlAst(content, { tolerant: true });
   } catch {
+    scanFallbackConfigLines(relPath, lines, disabled, out);
     return;
   }
 
-  // 1. Inspect [mcp_servers.*] and [servers.*] tables with full parity to JSON configs
+  // 1. Inspect [mcp_servers.*], [servers.*], and [[mcp_servers]] array-of-tables with full parity to JSON configs
   for (const containerName of ['mcp_servers', 'mcpServers', 'servers'] as const) {
     const serversEntry = root.entries.get(containerName);
-    if (serversEntry && serversEntry.value.kind === 'table') {
+    if (!serversEntry) continue;
+
+    if (serversEntry.value.kind === 'table') {
       for (const [srvName, srvProp] of serversEntry.value.entries) {
-        if (srvProp.value.kind !== 'table') continue;
-        const srvTbl = srvProp.value;
-
-        const cmdEntry = srvTbl.entries.get('command');
-        const argsEntry = srvTbl.entries.get('args');
-        const urlEntry = srvTbl.entries.get('url') ?? srvTbl.entries.get('http_url') ?? srvTbl.entries.get('server_url');
-
-        const argStrings =
-          argsEntry && argsEntry.value.kind === 'array'
-            ? argsEntry.value.elements
-                .filter((e): e is Extract<typeof e, { kind: 'string' }> => e.kind === 'string')
-                .map((e) => e.value)
-            : [];
-
-        const secretMaps: NormalizedMcpServerEntry['secretMaps'] = [];
-        for (const mapName of ['env', 'headers', 'http_headers'] as const) {
-          const mapEntry = srvTbl.entries.get(mapName);
-          if (mapEntry && mapEntry.value.kind === 'table') {
-            const entries: Array<{ key: string; value: string; span: SourceSpan }> = [];
-            for (const [k, prop] of mapEntry.value.entries) {
-              if (prop.value.kind === 'string') {
-                entries.push({ key: k, value: prop.value.value, span: prop.span });
-              }
+        if (srvProp.value.kind === 'table') {
+          inspectTomlMcpServerTable(srvName, srvProp.value, containerName, relPath, lines, disabled, out);
+        } else if (srvProp.value.kind === 'array') {
+          srvProp.value.elements.forEach((el, idx) => {
+            if (el.kind === 'table') {
+              inspectTomlMcpServerTable(`${srvName}[${idx}]`, el, containerName, relPath, lines, disabled, out);
             }
-            secretMaps.push({ mapName, entries });
-          }
+          });
         }
-
-        // Also check direct secret fields on the server table (e.g. bearer_token = "...", api_key = "...")
-        const directSecrets: Array<{ key: string; value: string; span: SourceSpan }> = [];
-        for (const [k, prop] of srvTbl.entries) {
-          if (prop.value.kind === 'string' && SENSITIVE_KEY_NAME_RE.test(k)) {
-            directSecrets.push({ key: k, value: prop.value.value, span: prop.span });
-          }
-        }
-        if (directSecrets.length > 0) {
-          secretMaps.push({ mapName: containerName, entries: directSecrets });
-        }
-
-        inspectNormalizedMcpServer(
-          {
-            name: srvName,
-            ...(cmdEntry && cmdEntry.value.kind === 'string'
-              ? { command: { value: cmdEntry.value.value, span: cmdEntry.span } }
-              : {}),
-            args: argStrings,
-            ...(urlEntry && urlEntry.value.kind === 'string'
-              ? { url: { value: urlEntry.value.value, span: urlEntry.value.span } }
-              : {}),
-            secretMaps,
-          },
-          relPath,
-          lines,
-          disabled,
-          out,
-        );
       }
+    } else if (serversEntry.value.kind === 'array') {
+      serversEntry.value.elements.forEach((el, idx) => {
+        if (el.kind === 'table') {
+          const nameProp = el.entries.get('name') ?? el.entries.get('id');
+          const srvName =
+            nameProp && nameProp.value.kind === 'string' && nameProp.value.value.trim().length > 0
+              ? nameProp.value.value.trim()
+              : `${containerName}[${idx}]`;
+          inspectTomlMcpServerTable(srvName, el, containerName, relPath, lines, disabled, out);
+        }
+      });
     }
   }
 
-  // 2. Recursively walk remaining TOML tables for approval/sandbox bypasses (ACG104), hooks, and hardcoded secret keys (ACG001)
+  // 2. Recursively walk remaining TOML tables & array-of-tables for sandbox bypasses (ACG104), hooks, and hardcoded secret keys (ACG001)
   const walkTable = (tbl: TomlTableNode, pathPrefix: string[]): void => {
     for (const [key, prop] of tbl.entries) {
       const nextPath = [...pathPrefix, key];
       const topContainer = nextPath[0];
       const isInsideMcpServers =
-        (topContainer === 'mcp_servers' || topContainer === 'mcpServers' || topContainer === 'servers') &&
-        nextPath.length >= 2;
+        topContainer === 'mcp_servers' || topContainer === 'mcpServers' || topContainer === 'servers';
 
       if (prop.value.kind === 'table') {
         walkTable(prop.value, nextPath);
         continue;
+      }
+
+      if (prop.value.kind === 'array') {
+        for (const [idx, el] of prop.value.elements.entries()) {
+          if (el.kind === 'table') {
+            walkTable(el, [...nextPath, String(idx)]);
+          }
+        }
       }
 
       if (!disabled.has('ACG104')) {
@@ -520,10 +594,25 @@ function scanTomlAgentConfig(
       }
 
       // Codex notify / hook command arrays or strings
-      if (key === 'notify' || key === 'command') {
-        if (!isInsideMcpServers) {
-          if (prop.value.kind === 'string') {
-            for (const hazard of analyzeCommandHazards(prop.value.value)) {
+      if ((key === 'notify' || key === 'command') && !isInsideMcpServers) {
+        if (prop.value.kind === 'string') {
+          for (const hazard of analyzeCommandHazards(prop.value.value)) {
+            if (!disabled.has(hazard.ruleId)) {
+              addFinding(out, {
+                ruleId: hazard.ruleId,
+                file: relPath,
+                span: prop.span,
+                message: hazard.message,
+                snippet: lines[prop.span.startLine - 1]?.trim(),
+              });
+            }
+          }
+        } else if (prop.value.kind === 'array' && prop.value.elements.length > 0) {
+          const strs = prop.value.elements
+            .filter((e): e is Extract<typeof e, { kind: 'string' }> => e.kind === 'string')
+            .map((e) => e.value);
+          if (strs.length > 0) {
+            for (const hazard of analyzeCommandHazards(strs[0]!, strs.slice(1))) {
               if (!disabled.has(hazard.ruleId)) {
                 addFinding(out, {
                   ruleId: hazard.ruleId,
@@ -534,23 +623,6 @@ function scanTomlAgentConfig(
                 });
               }
             }
-          } else if (prop.value.kind === 'array' && prop.value.elements.length > 0) {
-            const strs = prop.value.elements
-              .filter((e): e is Extract<typeof e, { kind: 'string' }> => e.kind === 'string')
-              .map((e) => e.value);
-            if (strs.length > 0) {
-              for (const hazard of analyzeCommandHazards(strs[0]!, strs.slice(1))) {
-                if (!disabled.has(hazard.ruleId)) {
-                  addFinding(out, {
-                    ruleId: hazard.ruleId,
-                    file: relPath,
-                    span: prop.span,
-                    message: hazard.message,
-                    snippet: lines[prop.span.startLine - 1]?.trim(),
-                  });
-                }
-              }
-            }
           }
         }
       }
@@ -559,8 +631,7 @@ function scanTomlAgentConfig(
         !isInsideMcpServers &&
         !disabled.has('ACG001') &&
         prop.value.kind === 'string' &&
-        SENSITIVE_KEY_NAME_RE.test(key) &&
-        isHardcodedSecretValue(prop.value.value)
+        isHardcodedSecretEntry(key, prop.value.value)
       ) {
         addFinding(out, {
           ruleId: 'ACG001',
@@ -577,22 +648,113 @@ function scanTomlAgentConfig(
 }
 
 /**
+ * Line-level fallback security scanner invoked when a `.json`/`.jsonc`/`.toml` file fails AST parsing
+ * (for example due to syntax corruption or template syntax on an earlier line), preventing a syntax error
+ * on line 1 from silencing real command, sandbox, URL, or secret findings below it.
+ */
+function scanFallbackConfigLines(
+  relPath: string,
+  lines: string[],
+  disabled: Set<string>,
+  out: GuardFinding[],
+): void {
+  const kvRe = /^\s*["']?([A-Za-z0-9_.-]+)["']?\s*[:=]\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|(true|false))\s*,?\s*(?:#.*|\/\/.*)?$/;
+  let pendingCmd: { cmd: string; span: SourceSpan } | undefined;
+
+  lines.forEach((rawLine, idx) => {
+    const lineNum = idx + 1;
+    const span: SourceSpan = { startLine: lineNum, startColumn: 1, endLine: lineNum, endColumn: Math.max(1, rawLine.length) };
+    const m = kvRe.exec(rawLine);
+    if (m) {
+      const key = m[1]!;
+      const strVal = m[2] !== undefined ? m[2] : m[3];
+      const boolVal = m[4];
+
+      if (!disabled.has('ACG104')) {
+        if (
+          (key === 'approval_policy' && strVal === 'never') ||
+          (key === 'sandbox_mode' && strVal === 'danger-full-access') ||
+          (key === 'defaultMode' && strVal === 'bypassPermissions') ||
+          ((key === 'dangerouslySkipPermissions' || key === 'dangerously_bypass_approvals_and_sandbox') &&
+            boolVal === 'true')
+        ) {
+          addFinding(out, {
+            ruleId: 'ACG104',
+            file: relPath,
+            span,
+            message: `Committed agent config disables approval or sandbox isolation (${key})`,
+            snippet: rawLine.trim(),
+          });
+        }
+      }
+
+      if (key === 'command' && strVal !== undefined) {
+        pendingCmd = { cmd: strVal, span };
+        for (const hazard of analyzeCommandHazards(strVal)) {
+          if (!disabled.has(hazard.ruleId)) {
+            addFinding(out, {
+              ruleId: hazard.ruleId,
+              file: relPath,
+              span,
+              message: hazard.message,
+              snippet: rawLine.trim(),
+            });
+          }
+        }
+      } else if ((key === 'url' || key === 'serverUrl' || key === 'http_url' || key === 'server_url') && strVal !== undefined) {
+        inspectEndpointUrl(strVal, span, 'MCP server', relPath, lines, disabled, out);
+      } else if (strVal !== undefined && !disabled.has('ACG001') && isHardcodedSecretEntry(key, strVal)) {
+        addFinding(out, {
+          ruleId: 'ACG001',
+          file: relPath,
+          span,
+          message: `Hardcoded secret "${key}" in agent configuration`,
+          snippet: `"${key}": "[REDACTED]"`,
+        });
+      }
+      return;
+    }
+
+    // Check inline `args = [...]` paired with preceding `command = "..."`
+    if (pendingCmd && /^\s*["']?args["']?\s*[:=]\s*\[/.test(rawLine)) {
+      const argMatches = Array.from(rawLine.matchAll(/"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'/g))
+        .map((am) => am[1] ?? am[2] ?? '')
+        .filter((s) => s !== 'args');
+      if (argMatches.length > 0) {
+        for (const hazard of analyzeCommandHazards(pendingCmd.cmd, argMatches)) {
+          if (!disabled.has(hazard.ruleId)) {
+            addFinding(out, {
+              ruleId: hazard.ruleId,
+              file: relPath,
+              span: pendingCmd.span,
+              message: hazard.message,
+              snippet: lines[pendingCmd.span.startLine - 1]?.trim(),
+            });
+          }
+        }
+      }
+      pendingCmd = undefined;
+    }
+  });
+}
+
+/**
  * Checks if `content` at index `flagOffset` (where `codePointAt(flagOffset) === 0x1F3F4` Black Flag)
- * is a valid Unicode Emoji Subdivision Flag sequence (`U+1F3F4` + 2..14 tag chars `[0-9a-z]` + `U+E007F`).
- * Returns the UTF-16 code unit length of the entire valid emoji sequence if valid, or 0 otherwise.
+ * is one of the 3 official Unicode UTS #51 RGI Emoji Subdivision Flag sequences (`gbeng`, `gbsct`, `gbwls`).
+ * Arbitrary non-RGI tag sequences render as a plain black flag hiding invisible ASCII text and MUST NOT be exempted.
  */
 function measureValidSubdivisionFlagEmoji(content: string, flagOffset: number): number {
   if (content.codePointAt(flagOffset) !== 0x1f3f4) return 0;
   let cursor = flagOffset + 2;
-  let tagCount = 0;
-  while (cursor < content.length && tagCount <= 14) {
+  let asciiTag = '';
+  while (cursor < content.length && asciiTag.length <= 6) {
     const cp = content.codePointAt(cursor)!;
     if (cp === 0xe007f) {
-      return tagCount >= 2 ? cursor + 2 - flagOffset : 0;
+      return RGI_SUBDIVISION_FLAGS.has(asciiTag) ? cursor + 2 - flagOffset : 0;
     }
-    const isValidSubdivisionTag = (cp >= 0xe0030 && cp <= 0xe0039) || (cp >= 0xe0061 && cp <= 0xe007a);
-    if (!isValidSubdivisionTag) return 0;
-    tagCount++;
+    const isAsciiTagChar = (cp >= 0xe0030 && cp <= 0xe0039) || (cp >= 0xe0061 && cp <= 0xe007a);
+    if (!isAsciiTagChar) return 0;
+    asciiTag += String.fromCharCode(cp - 0xe0000);
     cursor += 2;
   }
   return 0;
@@ -770,21 +932,17 @@ function offsetToSpan(content: string, offset: number, length: number): SourceSp
   return { startLine, startColumn, endLine: line, endColumn: col };
 }
 
-function isJsonConfigFile(relPath: string): boolean {
-  return (
-    relPath.endsWith('.json') ||
-    relPath.endsWith('.jsonc') ||
-    relPath.endsWith('mcp.json')
-  );
+function isJsonConfigFile(lowerPath: string): boolean {
+  return lowerPath.endsWith('.json') || lowerPath.endsWith('.jsonc') || lowerPath.endsWith('mcp.json');
 }
 
-function isInstructionFile(relPath: string): boolean {
+function isInstructionFile(lowerPath: string): boolean {
   return (
-    relPath.endsWith('.md') ||
-    relPath.endsWith('.mdc') ||
-    relPath.endsWith('.cursorrules') ||
-    relPath.endsWith('.clinerules') ||
-    relPath.endsWith('.windsurfrules')
+    lowerPath.endsWith('.md') ||
+    lowerPath.endsWith('.mdc') ||
+    lowerPath.endsWith('.cursorrules') ||
+    lowerPath.endsWith('.clinerules') ||
+    lowerPath.endsWith('.windsurfrules')
   );
 }
 
