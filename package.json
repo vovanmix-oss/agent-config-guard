@@ -1,0 +1,64 @@
+{
+  "name": "agent-config-guard",
+  "version": "0.1.0",
+  "description": "Static security, hook-injection, Trojan-Unicode, and OPSEC scanner for .claude/, .codex/, .cursor/, CLAUDE.md, AGENTS.md, and .mcp.json with SARIF 2.1.0 Code Scanning output.",
+  "license": "MIT",
+  "author": "vovanmix",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "agent-config-guard": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "action.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vovanmix-oss/agent-config-guard.git"
+  },
+  "homepage": "https://github.com/vovanmix-oss/agent-config-guard#readme",
+  "bugs": {
+    "url": "https://github.com/vovanmix-oss/agent-config-guard/issues"
+  },
+  "keywords": [
+    "mcp",
+    "claude-code",
+    "codex",
+    "cursor",
+    "agents-md",
+    "static-analysis",
+    "security-scanner",
+    "sarif",
+    "prompt-injection",
+    "opsec"
+  ],
+  "dependencies": {
+    "ci-report-kit": "github:vovanmix-oss/ci-report-kit#v0.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8"
+  }
+}

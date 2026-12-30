@@ -1,0 +1,53 @@
+name: 'Agent Config Guard (MCP & AI Config Security Scanner)'
+description: 'Static security, shell-hook injection, Trojan-Unicode, and OPSEC linter for .claude/, .codex/, .cursor/, AGENTS.md, and .mcp.json.'
+author: 'vovanmix-oss'
+branding:
+  icon: 'lock'
+  color: 'red'
+inputs:
+  path:
+    description: 'Directory or file path to scan'
+    required: false
+    default: '.'
+  fail-on:
+    description: 'Minimum severity to fail CI: error, warning, or note'
+    required: false
+    default: 'error'
+  format:
+    description: 'Output format: text, github, sarif, junit, or json'
+    required: false
+    default: 'github'
+  sarif-output:
+    description: 'Optional path to write OASIS SARIF 2.1.0 output for GitHub Code Scanning'
+    required: false
+    default: ''
+  baseline:
+    description: 'Optional path to .agent-guard-baseline.json'
+    required: false
+    default: ''
+runs:
+  using: 'composite'
+  steps:
+    - name: Run agent-config-guard
+      shell: bash
+      env:
+        ACG_PATH: ${{ inputs.path }}
+        ACG_FAIL: ${{ inputs.fail-on }}
+        ACG_FMT: ${{ inputs.format }}
+        ACG_SARIF: ${{ inputs.sarif-output }}
+        ACG_BASE: ${{ inputs.baseline }}
+      run: |
+        set -euo pipefail
+        if [ ! -f "${{ github.action_path }}/dist/cli.js" ]; then
+          npm --prefix "${{ github.action_path }}" install --no-audit --no-fund --silent
+          npm --prefix "${{ github.action_path }}" run build --silent
+        fi
+        BASE_ARGS=()
+        [ -n "$ACG_BASE" ] && BASE_ARGS+=("--baseline" "$ACG_BASE")
+        if [ -n "$ACG_SARIF" ]; then
+          node "${{ github.action_path }}/dist/cli.js" scan "$ACG_PATH" --format sarif --fail-on "$ACG_FAIL" "${BASE_ARGS[@]}" -o "$ACG_SARIF" || EXIT_CODE=$?
+          node "${{ github.action_path }}/dist/cli.js" scan "$ACG_PATH" --format "$ACG_FMT" --fail-on "$ACG_FAIL" "${BASE_ARGS[@]}"
+          exit "${EXIT_CODE:-0}"
+        else
+          node "${{ github.action_path }}/dist/cli.js" scan "$ACG_PATH" --format "$ACG_FMT" --fail-on "$ACG_FAIL" "${BASE_ARGS[@]}"
+        fi
