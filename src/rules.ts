@@ -128,7 +128,7 @@ const REMOTE_PIPE_RE = new RegExp(
 const UNSAFE_INTERP_RE = new RegExp(
   `\\beval\\s+(?:["'$\`]|(?:\\$\\())|` +
     `(?:^|[;&|()\\s])${WRAPPER_CHAIN_GROUP}${SHELL_BIN_GROUP}(?:\\s+-[A-Za-z0-9-]+)*\\s+(?:-[A-Za-z]*c|-Command)\\s+` +
-    `(?:"[^"]*(?:${UNTRUSTED_HOOK_VAR_GROUP}|\`)[^"]*"|'[^']*(?:${UNTRUSTED_HOOK_VAR_GROUP}|\`)[^']*'|[^\\s"']*(?:${UNTRUSTED_HOOK_VAR_GROUP}|\`[^\`]*\`|\\$\\([^)]+\\))[^\\s"']*)`,
+    `(?:"[^"]*(?:${UNTRUSTED_HOOK_VAR_GROUP}|\`|\\$\\([^)]+\\))[^"]*"|'[^']*(?:${UNTRUSTED_HOOK_VAR_GROUP}|\`)[^']*'|[^\\s"']*(?:${UNTRUSTED_HOOK_VAR_GROUP}|\`[^\`]*\`|\\$\\([^)]+\\))[^\\s"']*)`,
   'i',
 );
 

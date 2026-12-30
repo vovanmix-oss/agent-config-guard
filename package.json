@@ -1,6 +1,6 @@
 {
   "name": "agent-config-guard",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Static security, hook-injection, Trojan-Unicode, and OPSEC scanner for .claude/, .codex/, .cursor/, CLAUDE.md, AGENTS.md, and .mcp.json with SARIF 2.1.0 Code Scanning output.",
   "license": "MIT",
   "author": "vovanmix",
@@ -20,7 +20,8 @@
     "dist",
     "action.yml",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "action"
   ],
   "engines": {
     "node": ">=20.0.0"
@@ -54,7 +55,7 @@
     "opsec"
   ],
   "dependencies": {
-    "ci-report-kit": "github:vovanmix-oss/ci-report-kit#v0.1.0"
+    "ci-report-kit": "git+https://github.com/vovanmix-oss/ci-report-kit.git#71514cec2bedd59b8408911bb827fb791d9afd29"
   },
   "devDependencies": {
     "@types/node": "^22.13.10",

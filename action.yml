@@ -38,11 +38,15 @@ runs:
         ACG_BASE: ${{ inputs.baseline }}
       run: |
         set -euo pipefail
-        if [ ! -f "${{ github.action_path }}/dist/cli.js" ]; then
-          npm --prefix "${{ github.action_path }}" install --no-audit --no-fund --silent
-          npm --prefix "${{ github.action_path }}" run build --silent
+        CLI_ENTRY="${{ github.action_path }}/action/cli.mjs"
+        if [ ! -f "$CLI_ENTRY" ]; then
+          if [ ! -f "${{ github.action_path }}/dist/cli.js" ]; then
+            npm --prefix "${{ github.action_path }}" ci --no-audit --no-fund --silent
+            npm --prefix "${{ github.action_path }}" run build --silent
+          fi
+          CLI_ENTRY="${{ github.action_path }}/dist/cli.js"
         fi
         ARGS=("scan" "$ACG_PATH" "--format" "$ACG_FMT" "--fail-on" "$ACG_FAIL")
         [ -n "$ACG_BASE" ] && ARGS+=("--baseline" "$ACG_BASE")
         [ -n "$ACG_SARIF" ] && ARGS+=("--sarif-out" "$ACG_SARIF")
-        node "${{ github.action_path }}/dist/cli.js" "${ARGS[@]}"
+        node "$CLI_ENTRY" "${ARGS[@]}"

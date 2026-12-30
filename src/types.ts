@@ -40,6 +40,8 @@ export interface GuardScanOptions {
   baseline?: GuardBaseline;
   /** Optional rule IDs to disable. */
   disableRules?: string[];
+  /** Skip files matched by root .gitignore during workspace directory traversal. Default: true. */
+  respectGitignore?: boolean;
 }
 
 export interface GuardScanResult {
