@@ -14,6 +14,7 @@ Deterministic static security, shell-hook injection, Trojan-Unicode, and OPSEC s
 | `ACG103` | `error` | Execution | Unquoted `$CLAUDE_TOOL_INPUT` / `$ARGUMENTS` variable interpolation inside `eval` or `sh -c` hooks |
 | `ACG104` | `warning` | Execution | Wildcard permissions (`Bash(*)`, `Write(/**)`), `bypassPermissions`, or `dangerouslySkipPermissions` |
 | `ACG105` | `error` | Execution | Non-loopback MCP endpoints using plaintext `http://` transport |
+| `ACG106` | `error` | Execution | Runtime code-injection environment variables (`NODE_OPTIONS --require`, `LD_PRELOAD`, `BASH_ENV`, `PYTHONPATH`) |
 | `ACG201` | `error` | Prompt Injection | Invisible bidirectional control characters or Unicode Tag-block (`U+E0000..U+E007F`) smuggling |
 | `ACG202` | `error` | Prompt Injection | Hidden HTML comments containing prompt-override or external exfiltration URLs |
 | `ACG301` | `warning` | OPSEC | Hardcoded personal OS home directory paths (`/Users/<username>`, `/home/<username>`) |
