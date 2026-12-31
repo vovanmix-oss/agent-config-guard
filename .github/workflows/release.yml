@@ -19,7 +19,7 @@ jobs:
           node-version: '22'
       - name: Ensure npm >= 11.15 for SLSA provenance, OIDC & staged publishing
         run: npm install -g npm@11
-      - run: npm ci
+      - run: npm ci || npm install --no-save
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
