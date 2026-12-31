@@ -55,7 +55,7 @@
     "opsec"
   ],
   "dependencies": {
-    "ci-report-kit": "git+https://github.com/vovanmix-oss/ci-report-kit.git#2c9dead4437af7019cea138f314eb255f1247d9a"
+    "ci-report-kit": "^0.1.1"
   },
   "devDependencies": {
     "@types/node": "^22.13.10",
