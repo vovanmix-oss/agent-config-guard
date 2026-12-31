@@ -2034,7 +2034,7 @@ function scanTomlAgentConfig(relPath, content, lines, disabled, out) {
     return;
   }
   if (!disabled.has("ACG201")) {
-    scanTomlAstHiddenUnicode(root, relPath, out);
+    scanTomlAstHiddenUnicode(root, relPath, out, lines);
   }
   for (const containerName of ["mcp_servers", "mcpServers", "servers"]) {
     const serversEntry = root.entries.get(containerName);
@@ -2227,7 +2227,7 @@ function isAllowedBmpVariationContext(content, idx) {
   } else {
     prevCp = prevChar;
   }
-  return prevCp > 127 && !(prevCp >= 65024 && prevCp <= 65039) && prevCp !== 65279;
+  return new RegExp("\\p{Extended_Pictographic}", "u").test(String.fromCodePoint(prevCp));
 }
 function findFirstHiddenUnicodeCodePoint(text) {
   for (let i = 0; i < text.length; i++) {
@@ -2276,18 +2276,29 @@ function scanJsonAstHiddenUnicode(node, relPath, out) {
     }
   }
 }
-function scanTomlAstHiddenUnicode(tbl, relPath, out) {
+function hasRawHiddenUnicodeOnLines(rawLines, span) {
+  for (let ln = span.startLine; ln <= span.endLine; ln++) {
+    const text = rawLines[ln - 1];
+    if (text !== void 0 && findFirstHiddenUnicodeCodePoint(text) !== null) return true;
+  }
+  return false;
+}
+function scanTomlAstHiddenUnicode(tbl, relPath, out, rawLines) {
   const visitVal = (val) => {
     if (val.kind === "string") {
-      emitDecodedUnicodeFindingIfEscaped(void 0, val.value, val.span, relPath, out);
+      if (!hasRawHiddenUnicodeOnLines(rawLines, val.span)) {
+        emitDecodedUnicodeFindingIfEscaped(void 0, val.value, val.span, relPath, out);
+      }
     } else if (val.kind === "array") {
       for (const el of val.elements) visitVal(el);
     } else if (val.kind === "table") {
-      scanTomlAstHiddenUnicode(val, relPath, out);
+      scanTomlAstHiddenUnicode(val, relPath, out, rawLines);
     }
   };
   for (const [k, prop] of tbl.entries) {
-    emitDecodedUnicodeFindingIfEscaped(void 0, k, prop.keySpan, relPath, out);
+    if (!hasRawHiddenUnicodeOnLines(rawLines, prop.keySpan)) {
+      emitDecodedUnicodeFindingIfEscaped(void 0, k, prop.keySpan, relPath, out);
+    }
     visitVal(prop.value);
   }
 }
@@ -2471,7 +2482,7 @@ function isJsonConfigFile(lowerPath) {
   return lowerPath.endsWith(".json") || lowerPath.endsWith(".jsonc") || lowerPath.endsWith("mcp.json");
 }
 function isHookScriptFile(lowerPath) {
-  return lowerPath.endsWith(".sh") || lowerPath.endsWith(".bash") || lowerPath.endsWith(".zsh") || lowerPath.endsWith(".ps1");
+  return lowerPath.endsWith(".sh") || lowerPath.endsWith(".bash") || lowerPath.endsWith(".zsh") || lowerPath.endsWith(".ps1") || lowerPath.endsWith(".py") || lowerPath.endsWith(".js") || lowerPath.endsWith(".mjs") || lowerPath.endsWith(".cjs") || lowerPath.endsWith(".ts");
 }
 function isInstructionFile(lowerPath) {
   return lowerPath.endsWith(".md") || lowerPath.endsWith(".mdc") || lowerPath.endsWith(".cursorrules") || lowerPath.endsWith(".clinerules") || lowerPath.endsWith(".windsurfrules");
@@ -2542,18 +2553,29 @@ function isTargetAgentFile(relPosixPath) {
   return false;
 }
 function compileGitignoreMatcher(gitignoreText) {
-  const regexes = [];
+  const rules = [];
   for (const rawLine of gitignoreText.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#") || line.startsWith("!")) continue;
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const negated = trimmed.startsWith("!");
+    const line = negated ? trimmed.slice(1) : trimmed;
+    if (!line) continue;
     const anchored = line.startsWith("/");
     const clean = line.replace(/^\/+/, "").replace(/\/+$/, "");
     if (!clean) continue;
     const escaped = clean.replace(/[.+^$${}()|[\]\\]/g, "\\$&").replace(/\*\*/g, "<<GLOBSTAR>>").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]").replace(/<<GLOBSTAR>>/g, ".*");
     const pattern = anchored || clean.includes("/") ? `^${escaped}(?:/.*)?$` : `(?:^|/)${escaped}(?:/.*)?$`;
-    regexes.push(new RegExp(pattern));
+    rules.push({ regex: new RegExp(pattern), negated });
   }
-  return (relPosix) => regexes.some((re) => re.test(relPosix));
+  return (relPosix) => {
+    let ignored = false;
+    for (const rule of rules) {
+      if (rule.regex.test(relPosix)) {
+        ignored = !rule.negated;
+      }
+    }
+    return ignored;
+  };
 }
 async function discoverAgentFiles(targetPath, options) {
   const info = await stat(targetPath);
@@ -2582,11 +2604,11 @@ async function discoverAgentFiles(targetPath, options) {
     for (const entry of entries) {
       const abs = join(dir, entry.name);
       const rel = relative(targetPath, abs).replace(/\\/g, "/");
-      if (isGitignored(rel)) continue;
       if (entry.isDirectory()) {
         if (IGNORED_DIRS.has(entry.name)) continue;
         await walk(abs);
       } else if (entry.isFile()) {
+        if (isGitignored(rel)) continue;
         if (isTargetAgentFile(rel)) {
           const fileStat = await stat(abs);
           if (fileStat.size <= MAX_SCAN_FILE_BYTES) {

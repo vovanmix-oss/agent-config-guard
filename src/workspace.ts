@@ -55,10 +55,13 @@ export function isTargetAgentFile(relPosixPath: string): boolean {
 }
 
 function compileGitignoreMatcher(gitignoreText: string): (relPosix: string) => boolean {
-  const regexes: RegExp[] = [];
+  const rules: Array<{ regex: RegExp; negated: boolean }> = [];
   for (const rawLine of gitignoreText.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#') || line.startsWith('!')) continue;
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const negated = trimmed.startsWith('!');
+    const line = negated ? trimmed.slice(1) : trimmed;
+    if (!line) continue;
     const anchored = line.startsWith('/');
     const clean = line.replace(/^\/+/, '').replace(/\/+$/, '');
     if (!clean) continue;
@@ -69,9 +72,17 @@ function compileGitignoreMatcher(gitignoreText: string): (relPosix: string) => b
       .replace(/\?/g, '[^/]')
       .replace(/<<GLOBSTAR>>/g, '.*');
     const pattern = anchored || clean.includes('/') ? `^${escaped}(?:/.*)?$` : `(?:^|/)${escaped}(?:/.*)?$`;
-    regexes.push(new RegExp(pattern));
+    rules.push({ regex: new RegExp(pattern), negated });
   }
-  return (relPosix: string) => regexes.some((re) => re.test(relPosix));
+  return (relPosix: string) => {
+    let ignored = false;
+    for (const rule of rules) {
+      if (rule.regex.test(relPosix)) {
+        ignored = !rule.negated;
+      }
+    }
+    return ignored;
+  };
 }
 
 export async function discoverAgentFiles(
@@ -108,11 +119,11 @@ export async function discoverAgentFiles(
     for (const entry of entries) {
       const abs = join(dir, entry.name);
       const rel = relative(targetPath, abs).replace(/\\/g, '/');
-      if (isGitignored(rel)) continue;
       if (entry.isDirectory()) {
         if (IGNORED_DIRS.has(entry.name)) continue;
         await walk(abs);
       } else if (entry.isFile()) {
+        if (isGitignored(rel)) continue;
         if (isTargetAgentFile(rel)) {
           const fileStat = await stat(abs);
           if (fileStat.size <= MAX_SCAN_FILE_BYTES) {

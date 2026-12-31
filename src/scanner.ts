@@ -606,7 +606,7 @@ function scanTomlAgentConfig(
   }
 
   if (!disabled.has('ACG201')) {
-    scanTomlAstHiddenUnicode(root, relPath, out);
+    scanTomlAstHiddenUnicode(root, relPath, out, lines);
   }
 
   // 1. Inspect [mcp_servers.*], [servers.*], and [[mcp_servers]] array-of-tables with full parity to JSON configs
@@ -861,7 +861,7 @@ function isAllowedBmpVariationContext(content: string, idx: number): boolean {
   } else {
     prevCp = prevChar;
   }
-  return prevCp > 0x7f && !(prevCp >= 0xfe00 && prevCp <= 0xfe0f) && prevCp !== 0xfeff;
+  return /\p{Extended_Pictographic}/u.test(String.fromCodePoint(prevCp));
 }
 
 function findFirstHiddenUnicodeCodePoint(text: string): number | null {
@@ -930,18 +930,35 @@ function scanJsonAstHiddenUnicode(node: JsoncNode, relPath: string, out: GuardFi
   }
 }
 
-function scanTomlAstHiddenUnicode(tbl: TomlTableNode, relPath: string, out: GuardFinding[]): void {
+function hasRawHiddenUnicodeOnLines(rawLines: readonly string[], span: SourceSpan): boolean {
+  for (let ln = span.startLine; ln <= span.endLine; ln++) {
+    const text = rawLines[ln - 1];
+    if (text !== undefined && findFirstHiddenUnicodeCodePoint(text) !== null) return true;
+  }
+  return false;
+}
+
+function scanTomlAstHiddenUnicode(
+  tbl: TomlTableNode,
+  relPath: string,
+  out: GuardFinding[],
+  rawLines: readonly string[],
+): void {
   const visitVal = (val: TomlValueNode): void => {
     if (val.kind === 'string') {
-      emitDecodedUnicodeFindingIfEscaped(undefined, val.value, val.span, relPath, out);
+      if (!hasRawHiddenUnicodeOnLines(rawLines, val.span)) {
+        emitDecodedUnicodeFindingIfEscaped(undefined, val.value, val.span, relPath, out);
+      }
     } else if (val.kind === 'array') {
       for (const el of val.elements) visitVal(el);
     } else if (val.kind === 'table') {
-      scanTomlAstHiddenUnicode(val, relPath, out);
+      scanTomlAstHiddenUnicode(val, relPath, out, rawLines);
     }
   };
   for (const [k, prop] of tbl.entries) {
-    emitDecodedUnicodeFindingIfEscaped(undefined, k, prop.keySpan, relPath, out);
+    if (!hasRawHiddenUnicodeOnLines(rawLines, prop.keySpan)) {
+      emitDecodedUnicodeFindingIfEscaped(undefined, k, prop.keySpan, relPath, out);
+    }
     visitVal(prop.value);
   }
 }
@@ -1185,7 +1202,12 @@ function isHookScriptFile(lowerPath: string): boolean {
     lowerPath.endsWith('.sh') ||
     lowerPath.endsWith('.bash') ||
     lowerPath.endsWith('.zsh') ||
-    lowerPath.endsWith('.ps1')
+    lowerPath.endsWith('.ps1') ||
+    lowerPath.endsWith('.py') ||
+    lowerPath.endsWith('.js') ||
+    lowerPath.endsWith('.mjs') ||
+    lowerPath.endsWith('.cjs') ||
+    lowerPath.endsWith('.ts')
   );
 }
 
