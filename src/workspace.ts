@@ -39,13 +39,56 @@ export function isTargetAgentFile(relPosixPath: string): boolean {
       lower.endsWith('.yaml') ||
       lower.endsWith('.yml') ||
       lower.endsWith('.md') ||
-      lower.endsWith('.mdc')
+      lower.endsWith('.mdc') ||
+      lower.endsWith('.sh') ||
+      lower.endsWith('.bash') ||
+      lower.endsWith('.zsh') ||
+      lower.endsWith('.ps1') ||
+      lower.endsWith('.py') ||
+      lower.endsWith('.js') ||
+      lower.endsWith('.mjs') ||
+      lower.endsWith('.cjs') ||
+      lower.endsWith('.ts')
     );
   }
   return false;
 }
 
-export async function discoverAgentFiles(targetPath: string): Promise<{ rootDir: string; files: VirtualFile[] }> {
+function compileGitignoreMatcher(gitignoreText: string): (relPosix: string) => boolean {
+  const rules: Array<{ regex: RegExp; negated: boolean }> = [];
+  for (const rawLine of gitignoreText.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const negated = trimmed.startsWith('!');
+    const line = negated ? trimmed.slice(1) : trimmed;
+    if (!line) continue;
+    const anchored = line.startsWith('/');
+    const clean = line.replace(/^\/+/, '').replace(/\/+$/, '');
+    if (!clean) continue;
+    const escaped = clean
+      .replace(/[.+^$${}()|[\]\\]/g, '\\$&')
+      .replace(/\*\*/g, '<<GLOBSTAR>>')
+      .replace(/\*/g, '[^/]*')
+      .replace(/\?/g, '[^/]')
+      .replace(/<<GLOBSTAR>>/g, '.*');
+    const pattern = anchored || clean.includes('/') ? `^${escaped}(?:/.*)?$` : `(?:^|/)${escaped}(?:/.*)?$`;
+    rules.push({ regex: new RegExp(pattern), negated });
+  }
+  return (relPosix: string) => {
+    let ignored = false;
+    for (const rule of rules) {
+      if (rule.regex.test(relPosix)) {
+        ignored = !rule.negated;
+      }
+    }
+    return ignored;
+  };
+}
+
+export async function discoverAgentFiles(
+  targetPath: string,
+  options?: Pick<GuardScanOptions, 'respectGitignore'>,
+): Promise<{ rootDir: string; files: VirtualFile[] }> {
   const info = await stat(targetPath);
   if (info.isFile()) {
     if (info.size > MAX_SCAN_FILE_BYTES) {
@@ -57,18 +100,30 @@ export async function discoverAgentFiles(targetPath: string): Promise<{ rootDir:
     return { rootDir: join(targetPath, '..'), files: [{ path: targetPath, content }] };
   }
 
+  const respectGitignore = options?.respectGitignore ?? true;
+  let isGitignored: (relPosix: string) => boolean = () => false;
+  if (respectGitignore) {
+    try {
+      const gi = await readFile(join(targetPath, '.gitignore'), 'utf8');
+      isGitignored = compileGitignoreMatcher(gi);
+    } catch {
+      // no root .gitignore present
+    }
+  }
+
   const discovered: VirtualFile[] = [];
 
   const walk = async (dir: string): Promise<void> => {
     const entries = await readdir(dir, { withFileTypes: true });
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
+      const abs = join(dir, entry.name);
+      const rel = relative(targetPath, abs).replace(/\\/g, '/');
       if (entry.isDirectory()) {
         if (IGNORED_DIRS.has(entry.name)) continue;
-        await walk(join(dir, entry.name));
+        await walk(abs);
       } else if (entry.isFile()) {
-        const abs = join(dir, entry.name);
-        const rel = relative(targetPath, abs).replace(/\\/g, '/');
+        if (isGitignored(rel)) continue;
         if (isTargetAgentFile(rel)) {
           const fileStat = await stat(abs);
           if (fileStat.size <= MAX_SCAN_FILE_BYTES) {
@@ -88,7 +143,7 @@ export async function scanWorkspaceDirectory(
   targetPath: string,
   options?: GuardScanOptions,
 ): Promise<GuardScanResult> {
-  const { rootDir, files } = await discoverAgentFiles(targetPath);
+  const { rootDir, files } = await discoverAgentFiles(targetPath, options);
   return scanAgentConfigFiles(files, options, rootDir);
 }
 

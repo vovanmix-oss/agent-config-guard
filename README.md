@@ -36,7 +36,7 @@ npx agent-config-guard baseline . -o .agent-guard-baseline.json
 ## GitHub Action (with GitHub Code Scanning SARIF Upload)
 
 ```yaml
-- uses: vovanmix-oss/agent-config-guard@v0.1.0
+- uses: vovanmix-oss/agent-config-guard@v0.1.1
   with:
     path: '.'
     fail-on: 'error'

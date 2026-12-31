@@ -8,7 +8,7 @@ import {
 } from 'ci-report-kit';
 import { getObjectProp, parseJsoncAst, type JsoncNode } from './jsonc.js';
 import { analyzeCommandHazards, GUARD_RULES, RULE_BY_ID } from './rules.js';
-import { parseTomlAst, type TomlTableNode } from './toml.js';
+import { parseTomlAst, type TomlTableNode, type TomlValueNode } from './toml.js';
 import type { GuardFinding, GuardScanOptions, GuardScanResult, GuardSeverity, SourceSpan } from './types.js';
 
 export interface VirtualFile {
@@ -56,8 +56,6 @@ const SAFE_HOME_NAMES = new Set([
   'username',
   'yourname',
   'your-name',
-  'alice',
-  'bob',
   'example',
   'redacted-user',
 ]);
@@ -165,6 +163,11 @@ export function scanAgentConfigFiles(
     // 4. Scan TOML configs (e.g., .codex/config.toml) via full TOML AST (with line-level fallback on malformed/templated syntax)
     if (lowerPath.endsWith('.toml')) {
       scanTomlAgentConfig(relPath, file.content, lines, disabled, rawFindings);
+    }
+
+    // 4b. Scan executable hook script files inside .claude/, .codex/, .cursor/
+    if (isHookScriptFile(lowerPath)) {
+      scanHookScriptContent(relPath, file.content, lines, disabled, rawFindings);
     }
 
     // 5. Scan inline provider secrets & OPSEC leaks across all agent files
@@ -290,6 +293,7 @@ function inspectNormalizedMcpServer(
             span: entry.span,
             message: `MCP server "${srv.name}" hardcodes secret "${entry.key}" in "${secretMap.mapName}"; reference an environment variable (e.g. "\${${entry.key}}") instead`,
             snippet: `"${entry.key}": "[REDACTED]"`,
+            fingerprintContext: `${srv.name}.${secretMap.mapName}.${entry.key}`,
           });
         }
       }
@@ -311,7 +315,55 @@ function scanJsonAgentConfig(
     scanFallbackConfigLines(relPath, lines, disabled, out);
     return;
   }
+  if (!disabled.has('ACG201')) {
+    scanJsonAstHiddenUnicode(ast, relPath, out);
+  }
   if (ast.kind !== 'object') return;
+
+  // Top-level "env" map (e.g. .claude/settings.json)
+  const topEnvProp = getObjectProp(ast, 'env');
+  if (topEnvProp && topEnvProp.value.kind === 'object' && !disabled.has('ACG001')) {
+    for (const p of topEnvProp.value.properties) {
+      if (p.value.kind === 'primitive' && typeof p.value.value === 'string' && isHardcodedSecretEntry(p.key, p.value.value)) {
+        addFinding(out, {
+          ruleId: 'ACG001',
+          file: relPath,
+          span: p.span,
+          message: `Agent config hardcodes secret "${p.key}" in top-level "env"; reference external shell environment instead`,
+          snippet: `"${p.key}": "[REDACTED]"`,
+          fingerprintContext: `env.${p.key}`,
+        });
+      }
+    }
+  }
+
+  // Claude Code shell-executing helper settings (apiKeyHelper, awsAuthRefresh, awsCredentialExport, otelHeadersHelper, statusLine, fileSuggestion)
+  for (const helperKey of ['apiKeyHelper', 'awsAuthRefresh', 'awsCredentialExport', 'otelHeadersHelper', 'statusLine', 'fileSuggestion'] as const) {
+    const helperProp = getObjectProp(ast, helperKey);
+    if (!helperProp) continue;
+    let helperCmd: { cmd: string; span: SourceSpan } | undefined;
+    if (helperProp.value.kind === 'primitive' && typeof helperProp.value.value === 'string') {
+      helperCmd = { cmd: helperProp.value.value, span: helperProp.span };
+    } else if (helperProp.value.kind === 'object') {
+      const subCmd = getObjectProp(helperProp.value, 'command');
+      if (subCmd && subCmd.value.kind === 'primitive' && typeof subCmd.value.value === 'string') {
+        helperCmd = { cmd: subCmd.value.value, span: subCmd.span };
+      }
+    }
+    if (helperCmd) {
+      for (const hazard of analyzeCommandHazards(helperCmd.cmd)) {
+        if (!disabled.has(hazard.ruleId)) {
+          addFinding(out, {
+            ruleId: hazard.ruleId,
+            file: relPath,
+            span: helperCmd.span,
+            message: `[${helperKey}] ${hazard.message}`,
+            snippet: lines[helperCmd.span.startLine - 1]?.trim(),
+          });
+        }
+      }
+    }
+  }
 
   const serversProp = getObjectProp(ast, 'mcpServers') ?? getObjectProp(ast, 'servers');
   if (serversProp && serversProp.value.kind === 'object') {
@@ -413,32 +465,62 @@ function scanJsonAgentConfig(
 
   const hooksProp = getObjectProp(ast, 'hooks');
   if (hooksProp) {
-    walkHookCommands(hooksProp.value, (cmdStr, span) => {
-      for (const hazard of analyzeCommandHazards(cmdStr)) {
+    walkHookNodes(hooksProp.value, relPath, lines, disabled, out);
+  }
+}
+
+function walkHookNodes(
+  node: JsoncNode,
+  relPath: string,
+  lines: string[],
+  disabled: Set<string>,
+  out: GuardFinding[],
+): void {
+  if (node.kind === 'array') {
+    for (const el of node.elements) walkHookNodes(el, relPath, lines, disabled, out);
+    return;
+  }
+  if (node.kind !== 'object') return;
+
+  const typeProp = getObjectProp(node, 'type');
+  const urlProp = getObjectProp(node, 'url') ?? getObjectProp(node, 'endpoint');
+  if (urlProp && urlProp.value.kind === 'primitive' && typeof urlProp.value.value === 'string') {
+    const label =
+      typeProp && typeProp.value.kind === 'primitive' && typeProp.value.value === 'http' ? 'HTTP hook' : 'Hook endpoint';
+    inspectEndpointUrl(urlProp.value.value, urlProp.value.span, label, relPath, lines, disabled, out);
+  }
+
+  const headersProp = getObjectProp(node, 'headers');
+  if (headersProp && headersProp.value.kind === 'object' && !disabled.has('ACG001')) {
+    for (const hp of headersProp.value.properties) {
+      if (hp.value.kind === 'primitive' && typeof hp.value.value === 'string' && isHardcodedSecretEntry(hp.key, hp.value.value)) {
+        addFinding(out, {
+          ruleId: 'ACG001',
+          file: relPath,
+          span: hp.span,
+          message: `HTTP hook hardcodes secret header "${hp.key}"; use environment interpolation instead`,
+          snippet: `"${hp.key}": "[REDACTED]"`,
+          fingerprintContext: `hooks.headers.${hp.key}.${hp.span.startLine}`,
+        });
+      }
+    }
+  }
+
+  for (const prop of node.properties) {
+    if (prop.key === 'command' && prop.value.kind === 'primitive' && typeof prop.value.value === 'string') {
+      for (const hazard of analyzeCommandHazards(prop.value.value)) {
         if (!disabled.has(hazard.ruleId)) {
           addFinding(out, {
             ruleId: hazard.ruleId,
             file: relPath,
-            span,
+            span: prop.span,
             message: hazard.message,
-            snippet: lines[span.startLine - 1]?.trim(),
+            snippet: lines[prop.span.startLine - 1]?.trim(),
           });
         }
       }
-    });
-  }
-}
-
-function walkHookCommands(node: JsoncNode, onCommand: (cmd: string, span: SourceSpan) => void): void {
-  if (node.kind === 'array') {
-    for (const el of node.elements) walkHookCommands(el, onCommand);
-  } else if (node.kind === 'object') {
-    for (const prop of node.properties) {
-      if (prop.key === 'command' && prop.value.kind === 'primitive' && typeof prop.value.value === 'string') {
-        onCommand(prop.value.value, prop.span);
-      } else {
-        walkHookCommands(prop.value, onCommand);
-      }
+    } else if (prop.key !== 'headers') {
+      walkHookNodes(prop.value, relPath, lines, disabled, out);
     }
   }
 }
@@ -521,6 +603,10 @@ function scanTomlAgentConfig(
   } catch {
     scanFallbackConfigLines(relPath, lines, disabled, out);
     return;
+  }
+
+  if (!disabled.has('ACG201')) {
+    scanTomlAstHiddenUnicode(root, relPath, out, lines);
   }
 
   // 1. Inspect [mcp_servers.*], [servers.*], and [[mcp_servers]] array-of-tables with full parity to JSON configs
@@ -760,6 +846,161 @@ function measureValidSubdivisionFlagEmoji(content: string, flagOffset: number): 
   return 0;
 }
 
+function isAllowedBmpVariationContext(content: string, idx: number): boolean {
+  if (idx === 0) return false;
+  // Keycap sequence: [0-9#*] + U+FE0F + U+20E3
+  const prevChar = content.charCodeAt(idx - 1);
+  const nextChar = idx + 1 < content.length ? content.charCodeAt(idx + 1) : 0;
+  if (nextChar === 0x20e3 && (prevChar === 0x23 || prevChar === 0x2a || (prevChar >= 0x30 && prevChar <= 0x39))) {
+    return true;
+  }
+  // Allow standard emoji/symbol presentation selector immediately after a non-ASCII symbol/emoji base
+  let prevCp: number;
+  if (prevChar >= 0xdc00 && prevChar <= 0xdfff && idx >= 2) {
+    prevCp = content.codePointAt(idx - 2)!;
+  } else {
+    prevCp = prevChar;
+  }
+  return /\p{Extended_Pictographic}/u.test(String.fromCodePoint(prevCp));
+}
+
+function findFirstHiddenUnicodeCodePoint(text: string): number | null {
+  for (let i = 0; i < text.length; i++) {
+    const cp = text.codePointAt(i)!;
+    if (cp === 0x1f3f4) {
+      const flagLen = measureValidSubdivisionFlagEmoji(text, i);
+      if (flagLen > 0) {
+        i += flagLen - 1;
+        continue;
+      }
+    }
+    const isBidiOrZeroWidth =
+      cp === 0x061c ||
+      cp === 0x180e ||
+      (cp >= 0x200b && cp <= 0x200f) ||
+      (cp >= 0x202a && cp <= 0x202e) ||
+      (cp >= 0x2060 && cp <= 0x2064) ||
+      (cp >= 0x2066 && cp <= 0x2069) ||
+      (cp === 0xfeff && i > 0);
+    const isSmugglingBlock =
+      (cp >= 0xe0000 && cp <= 0xe007f) ||
+      (cp >= 0xe0100 && cp <= 0xe01ef) ||
+      (cp >= 0xfe00 && cp <= 0xfe0f && !isAllowedBmpVariationContext(text, i));
+    if (isBidiOrZeroWidth || isSmugglingBlock) {
+      return cp;
+    }
+    if (cp > 0xffff) i++;
+  }
+  return null;
+}
+
+function emitDecodedUnicodeFindingIfEscaped(
+  rawSourceLiteral: string | undefined,
+  decodedText: string,
+  span: SourceSpan,
+  relPath: string,
+  out: GuardFinding[],
+): void {
+  if (rawSourceLiteral !== undefined && !/\\[uU]/.test(rawSourceLiteral)) return;
+  const cp = findFirstHiddenUnicodeCodePoint(decodedText);
+  if (cp !== null) {
+    const hex = 'U+' + cp.toString(16).toUpperCase().padStart(4, '0');
+    addFinding(out, {
+      ruleId: 'ACG201',
+      file: relPath,
+      span,
+      message: `Escaped hidden Unicode control/smuggling character ${hex} detected in agent configuration string (Trojan-Source or invisible prompt injection)`,
+      snippet: `line ${span.startLine}:${span.startColumn} (${hex})`,
+    });
+  }
+}
+
+function scanJsonAstHiddenUnicode(node: JsoncNode, relPath: string, out: GuardFinding[]): void {
+  if (node.kind === 'primitive') {
+    if (typeof node.value === 'string') {
+      emitDecodedUnicodeFindingIfEscaped(node.raw, node.value, node.span, relPath, out);
+    }
+  } else if (node.kind === 'array') {
+    for (const el of node.elements) scanJsonAstHiddenUnicode(el, relPath, out);
+  } else {
+    for (const prop of node.properties) {
+      emitDecodedUnicodeFindingIfEscaped(undefined, prop.key, prop.keySpan, relPath, out);
+      scanJsonAstHiddenUnicode(prop.value, relPath, out);
+    }
+  }
+}
+
+function hasRawHiddenUnicodeOnLines(rawLines: readonly string[], span: SourceSpan): boolean {
+  for (let ln = span.startLine; ln <= span.endLine; ln++) {
+    const text = rawLines[ln - 1];
+    if (text !== undefined && findFirstHiddenUnicodeCodePoint(text) !== null) return true;
+  }
+  return false;
+}
+
+function scanTomlAstHiddenUnicode(
+  tbl: TomlTableNode,
+  relPath: string,
+  out: GuardFinding[],
+  rawLines: readonly string[],
+): void {
+  const visitVal = (val: TomlValueNode): void => {
+    if (val.kind === 'string') {
+      if (!hasRawHiddenUnicodeOnLines(rawLines, val.span)) {
+        emitDecodedUnicodeFindingIfEscaped(undefined, val.value, val.span, relPath, out);
+      }
+    } else if (val.kind === 'array') {
+      for (const el of val.elements) visitVal(el);
+    } else if (val.kind === 'table') {
+      scanTomlAstHiddenUnicode(val, relPath, out, rawLines);
+    }
+  };
+  for (const [k, prop] of tbl.entries) {
+    if (!hasRawHiddenUnicodeOnLines(rawLines, prop.keySpan)) {
+      emitDecodedUnicodeFindingIfEscaped(undefined, k, prop.keySpan, relPath, out);
+    }
+    visitVal(prop.value);
+  }
+}
+
+function scanHookScriptContent(
+  relPath: string,
+  content: string,
+  lines: string[],
+  disabled: Set<string>,
+  out: GuardFinding[],
+): void {
+  lines.forEach((rawLine, idx) => {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) return;
+    const lineNum = idx + 1;
+    const span: SourceSpan = { startLine: lineNum, startColumn: 1, endLine: lineNum, endColumn: Math.max(1, rawLine.length) };
+    for (const hazard of analyzeCommandHazards(trimmed)) {
+      if (!disabled.has(hazard.ruleId)) {
+        addFinding(out, {
+          ruleId: hazard.ruleId,
+          file: relPath,
+          span,
+          message: hazard.message,
+          snippet: trimmed.slice(0, 120),
+        });
+      }
+    }
+  });
+  // Also catch multiline pipe-to-interpreter spans across line breaks
+  for (const hazard of analyzeCommandHazards(content)) {
+    if (!disabled.has(hazard.ruleId) && !out.some((f) => f.file === relPath && f.ruleId === hazard.ruleId)) {
+      addFinding(out, {
+        ruleId: hazard.ruleId,
+        file: relPath,
+        span: { startLine: 1, startColumn: 1, endLine: Math.max(1, lines.length), endColumn: 1 },
+        message: hazard.message,
+        snippet: lines[0]?.trim().slice(0, 120),
+      });
+    }
+  }
+}
+
 function scanHiddenUnicode(relPath: string, content: string, out: GuardFinding[]): void {
   let line = 1;
   let col = 1;
@@ -791,7 +1032,10 @@ function scanHiddenUnicode(relPath: string, content: string, out: GuardFinding[]
       (cp >= 0x2060 && cp <= 0x2064) ||
       (cp >= 0x2066 && cp <= 0x2069) ||
       (cp === 0xfeff && i > 0);
-    const isSmugglingBlock = (cp >= 0xe0000 && cp <= 0xe007f) || (cp >= 0xe0100 && cp <= 0xe01ef);
+    const isSmugglingBlock =
+      (cp >= 0xe0000 && cp <= 0xe007f) ||
+      (cp >= 0xe0100 && cp <= 0xe01ef) ||
+      (cp >= 0xfe00 && cp <= 0xfe0f && !isAllowedBmpVariationContext(content, i));
 
     if (isBidiOrZeroWidth || isSmugglingBlock) {
       const hex = 'U+' + cp.toString(16).toUpperCase().padStart(4, '0');
@@ -805,8 +1049,13 @@ function scanHiddenUnicode(relPath: string, content: string, out: GuardFinding[]
       if (isSmugglingBlock) {
         while (i + charLen < content.length) {
           const nextCp = content.codePointAt(i + charLen)!;
-          if ((nextCp >= 0xe0000 && nextCp <= 0xe007f) || (nextCp >= 0xe0100 && nextCp <= 0xe01ef)) {
-            i += 2;
+          const nextLen = nextCp > 0xffff ? 2 : 1;
+          if (
+            (nextCp >= 0xe0000 && nextCp <= 0xe007f) ||
+            (nextCp >= 0xe0100 && nextCp <= 0xe01ef) ||
+            (nextCp >= 0xfe00 && nextCp <= 0xfe0f)
+          ) {
+            i += nextLen;
             col++;
           } else {
             break;
@@ -864,9 +1113,19 @@ function scanTextTokensAndOpsec(
       }
 
       if (!disabled.has('ACG302')) {
+        const isMarkdownDoc = isInstructionFile(relPath.toLowerCase());
         PRIVATE_NET_RE.lastIndex = 0;
         let pm: RegExpExecArray | null;
         while ((pm = PRIVATE_NET_RE.exec(line)) !== null) {
+          const matchedHost = pm[0];
+          const escapedHost = matchedHost.replace(/\./g, '\\.');
+          const hasEndpointContext =
+            /(?:https?|wss?|ssh):\/\//i.test(line) ||
+            line.includes(`${matchedHost}:`) ||
+            new RegExp('[=:]\\s*["\']?\\b' + escapedHost + '\\b').test(line);
+          if (isMarkdownDoc && /^(?:10\.|192\.168\.|172\.)/.test(matchedHost) && !hasEndpointContext) {
+            continue;
+          }
           const col = pm.index + 1;
           addFinding(out, {
             ruleId: 'ACG302',
@@ -889,12 +1148,14 @@ function addFinding(
     span: SourceSpan;
     message: string;
     snippet?: string;
+    fingerprintContext?: string;
   },
 ): void {
   const rule = RULE_BY_ID.get(input.ruleId)!;
+  const ctxPrefix = input.fingerprintContext ? `${input.fingerprintContext}:` : '';
   const fingerprint = computeLineFingerprint({
     ruleId: input.ruleId,
-    lineContent: `${input.file}:${input.snippet ?? input.message}`,
+    lineContent: `${input.file}:${ctxPrefix}${input.snippet ?? input.message}`,
   });
   list.push({
     ruleId: input.ruleId,
@@ -936,6 +1197,20 @@ function isJsonConfigFile(lowerPath: string): boolean {
   return lowerPath.endsWith('.json') || lowerPath.endsWith('.jsonc') || lowerPath.endsWith('mcp.json');
 }
 
+function isHookScriptFile(lowerPath: string): boolean {
+  return (
+    lowerPath.endsWith('.sh') ||
+    lowerPath.endsWith('.bash') ||
+    lowerPath.endsWith('.zsh') ||
+    lowerPath.endsWith('.ps1') ||
+    lowerPath.endsWith('.py') ||
+    lowerPath.endsWith('.js') ||
+    lowerPath.endsWith('.mjs') ||
+    lowerPath.endsWith('.cjs') ||
+    lowerPath.endsWith('.ts')
+  );
+}
+
 function isInstructionFile(lowerPath: string): boolean {
   return (
     lowerPath.endsWith('.md') ||
@@ -949,7 +1224,7 @@ function isInstructionFile(lowerPath: string): boolean {
 export function guardResultToSarif(result: GuardScanResult): SarifLog {
   const builder = new SarifBuilder({
     toolName: 'agent-config-guard',
-    toolVersion: '0.1.0',
+    toolVersion: '0.1.1',
     informationUri: 'https://github.com/vovanmix-oss/agent-config-guard',
   });
 
