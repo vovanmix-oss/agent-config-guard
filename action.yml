@@ -1,5 +1,5 @@
 name: 'Agent Config Guard (MCP & AI Config Security Scanner)'
-description: 'Static security, shell-hook injection, Trojan-Unicode, and OPSEC linter for .claude/, .codex/, .cursor/, AGENTS.md, and .mcp.json.'
+description: 'Security, hook-injection, Trojan-Unicode & OPSEC linter for .claude/, .codex/, .cursor/, AGENTS.md & .mcp.json.'
 author: 'vovanmix-oss'
 branding:
   icon: 'lock'
