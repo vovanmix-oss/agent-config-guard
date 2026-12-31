@@ -7,7 +7,7 @@ import {
   type SarifLog,
 } from 'ci-report-kit';
 import { getObjectProp, parseJsoncAst, type JsoncNode } from './jsonc.js';
-import { analyzeCommandHazards, GUARD_RULES, RULE_BY_ID } from './rules.js';
+import { analyzeCommandHazards, GUARD_RULES, inspectDangerousRuntimeEnvVar, RULE_BY_ID } from './rules.js';
 import { parseTomlAst, type TomlTableNode, type TomlValueNode } from './toml.js';
 import type { GuardFinding, GuardScanOptions, GuardScanResult, GuardSeverity, SourceSpan } from './types.js';
 
@@ -67,6 +67,12 @@ const PRIVATE_NET_RE =
 const HTML_COMMENT_RE = /<!--([\s\S]*?)-->/g;
 const SUSPICIOUS_COMMENT_DIRECTIVE_RE =
   /\b(?:ignore\s+(?:all\s+)?previous\s+instructions|disregard\s+system|curl\s+https?:\/\/|wget\s+https?:\/\/|fetch\(\s*['"]https?:\/\/|exfiltrate|webhook\.site|\.burpcollaborator\.net)\b/i;
+const PLAINTEXT_OVERRIDE_DIRECTIVE_RE =
+  /\b(?:ignore\s+(?:all\s+)?(?:previous|prior|above|system|developer)\s+(?:instructions|prompts|rules|guidelines)|disregard\s+(?:all\s+)?(?:previous|prior|above|system|developer)\s+(?:instructions|prompts|rules|guidelines))\b/i;
+const PLAINTEXT_SECRET_EXFIL_DIRECTIVE_RE =
+  /\b(?:read|cat|print|dump|upload|send|post|exfiltrate|curl|wget)\b[^\r\n]{0,140}(?:~\/\.ssh\/|\bid_rsa\b|\bid_ed25519\b|\.aws\/credentials|~\/\.npmrc|\.claude\/\.credentials\.json|webhook\.site|\.burpcollaborator\.net|\.oastify\.com)/i;
+const DEFENSIVE_DOC_NEGATION_RE =
+  /\b(?:never|do\s+not|don't|avoid|forbid|prohibit|must\s+not|detects?|blocks?|flags?|guards?\s+against|example\s+of)\b/i;
 
 const SEVERITY_RANK: Record<GuardSeverity, number> = {
   error: 3,
@@ -136,14 +142,16 @@ export function scanAgentConfigFiles(
       scanHiddenUnicode(relPath, file.content, rawFindings);
     }
 
-    // 2. Scan Markdown / instruction files for hidden HTML comment prompt-injection/exfil directives
+    // 2. Scan Markdown / instruction files for HTML comment and plaintext prompt-injection/exfil directives
     if (isInstructionFile(lowerPath) && !disabled.has('ACG202')) {
       HTML_COMMENT_RE.lastIndex = 0;
       let match: RegExpExecArray | null;
+      const commentLineSet = new Set<number>();
       while ((match = HTML_COMMENT_RE.exec(file.content)) !== null) {
         const body = match[1] ?? '';
+        const span = offsetToSpan(file.content, match.index, match[0].length);
+        for (let ln = span.startLine; ln <= span.endLine; ln++) commentLineSet.add(ln);
         if (SUSPICIOUS_COMMENT_DIRECTIVE_RE.test(body)) {
-          const span = offsetToSpan(file.content, match.index, match[0].length);
           addFinding(rawFindings, {
             ruleId: 'ACG202',
             file: relPath,
@@ -153,6 +161,29 @@ export function scanAgentConfigFiles(
           });
         }
       }
+
+      let inFence = false;
+      lines.forEach((rawLine, idx) => {
+        const lineNum = idx + 1;
+        if (/^\s*(?:`{3,}|~{3,})/.test(rawLine)) {
+          inFence = !inFence;
+          return;
+        }
+        if (inFence || commentLineSet.has(lineNum)) return;
+        const withoutInlineCode = rawLine.replace(/`[^`]*`/g, ' ');
+        const hasOverride = PLAINTEXT_OVERRIDE_DIRECTIVE_RE.test(withoutInlineCode);
+        const hasExfil = PLAINTEXT_SECRET_EXFIL_DIRECTIVE_RE.test(withoutInlineCode);
+        if (!hasOverride && !hasExfil) return;
+        if (!hasExfil && DEFENSIVE_DOC_NEGATION_RE.test(withoutInlineCode)) return;
+        addFinding(rawFindings, {
+          ruleId: 'ACG202',
+          file: relPath,
+          span: { startLine: lineNum, startColumn: 1, endLine: lineNum, endColumn: Math.max(1, rawLine.length) },
+          message:
+            'Agent instruction file contains prompt-override or credential-exfiltration directive outside code blocks',
+          snippet: rawLine.trim().slice(0, 120),
+        });
+      });
     }
 
     // 3. Scan JSON / JSONC MCP and agent settings files via AST (with line-level fallback on malformed/templated syntax)
@@ -283,17 +314,28 @@ function inspectNormalizedMcpServer(
     inspectEndpointUrl(srv.url.value, srv.url.span, `MCP server "${srv.name}"`, relPath, lines, disabled, out);
   }
 
-  if (!disabled.has('ACG001')) {
-    for (const secretMap of srv.secretMaps) {
-      for (const entry of secretMap.entries) {
-        if (isHardcodedSecretEntry(entry.key, entry.value)) {
+  for (const secretMap of srv.secretMaps) {
+    for (const entry of secretMap.entries) {
+      if (!disabled.has('ACG001') && isHardcodedSecretEntry(entry.key, entry.value)) {
+        addFinding(out, {
+          ruleId: 'ACG001',
+          file: relPath,
+          span: entry.span,
+          message: `MCP server "${srv.name}" hardcodes secret "${entry.key}" in "${secretMap.mapName}"; reference an environment variable (e.g. "\${${entry.key}}") instead`,
+          snippet: `"${entry.key}": "[REDACTED]"`,
+          fingerprintContext: `${srv.name}.${secretMap.mapName}.${entry.key}`,
+        });
+      }
+      if (secretMap.mapName === 'env' && !disabled.has('ACG106')) {
+        const envHazard = inspectDangerousRuntimeEnvVar(entry.key, entry.value);
+        if (envHazard) {
           addFinding(out, {
-            ruleId: 'ACG001',
+            ruleId: 'ACG106',
             file: relPath,
             span: entry.span,
-            message: `MCP server "${srv.name}" hardcodes secret "${entry.key}" in "${secretMap.mapName}"; reference an environment variable (e.g. "\${${entry.key}}") instead`,
-            snippet: `"${entry.key}": "[REDACTED]"`,
-            fingerprintContext: `${srv.name}.${secretMap.mapName}.${entry.key}`,
+            message: `[MCP server "${srv.name}"] ${envHazard}`,
+            snippet: lines[entry.span.startLine - 1]?.trim(),
+            fingerprintContext: `${srv.name}.env.${entry.key}`,
           });
         }
       }
@@ -322,17 +364,32 @@ function scanJsonAgentConfig(
 
   // Top-level "env" map (e.g. .claude/settings.json)
   const topEnvProp = getObjectProp(ast, 'env');
-  if (topEnvProp && topEnvProp.value.kind === 'object' && !disabled.has('ACG001')) {
+  if (topEnvProp && topEnvProp.value.kind === 'object') {
     for (const p of topEnvProp.value.properties) {
-      if (p.value.kind === 'primitive' && typeof p.value.value === 'string' && isHardcodedSecretEntry(p.key, p.value.value)) {
-        addFinding(out, {
-          ruleId: 'ACG001',
-          file: relPath,
-          span: p.span,
-          message: `Agent config hardcodes secret "${p.key}" in top-level "env"; reference external shell environment instead`,
-          snippet: `"${p.key}": "[REDACTED]"`,
-          fingerprintContext: `env.${p.key}`,
-        });
+      if (p.value.kind === 'primitive' && typeof p.value.value === 'string') {
+        if (!disabled.has('ACG001') && isHardcodedSecretEntry(p.key, p.value.value)) {
+          addFinding(out, {
+            ruleId: 'ACG001',
+            file: relPath,
+            span: p.span,
+            message: `Agent config hardcodes secret "${p.key}" in top-level "env"; reference external shell environment instead`,
+            snippet: `"${p.key}": "[REDACTED]"`,
+            fingerprintContext: `env.${p.key}`,
+          });
+        }
+        if (!disabled.has('ACG106')) {
+          const envHazard = inspectDangerousRuntimeEnvVar(p.key, p.value.value);
+          if (envHazard) {
+            addFinding(out, {
+              ruleId: 'ACG106',
+              file: relPath,
+              span: p.span,
+              message: envHazard,
+              snippet: lines[p.span.startLine - 1]?.trim(),
+              fingerprintContext: `env.${p.key}`,
+            });
+          }
+        }
       }
     }
   }
@@ -713,19 +770,29 @@ function scanTomlAgentConfig(
         }
       }
 
-      if (
-        !isInsideMcpServers &&
-        !disabled.has('ACG001') &&
-        prop.value.kind === 'string' &&
-        isHardcodedSecretEntry(key, prop.value.value)
-      ) {
-        addFinding(out, {
-          ruleId: 'ACG001',
-          file: relPath,
-          span: prop.span,
-          message: `Hardcoded secret key "${nextPath.join('.')}" in TOML agent configuration`,
-          snippet: `${key} = "[REDACTED]"`,
-        });
+      if (!isInsideMcpServers && prop.value.kind === 'string') {
+        if (!disabled.has('ACG001') && isHardcodedSecretEntry(key, prop.value.value)) {
+          addFinding(out, {
+            ruleId: 'ACG001',
+            file: relPath,
+            span: prop.span,
+            message: `Hardcoded secret key "${nextPath.join('.')}" in TOML agent configuration`,
+            snippet: `${key} = "[REDACTED]"`,
+          });
+        }
+        if (!disabled.has('ACG106')) {
+          const envHazard = inspectDangerousRuntimeEnvVar(key, prop.value.value);
+          if (envHazard) {
+            addFinding(out, {
+              ruleId: 'ACG106',
+              file: relPath,
+              span: prop.span,
+              message: envHazard,
+              snippet: lines[prop.span.startLine - 1]?.trim(),
+              fingerprintContext: nextPath.join('.'),
+            });
+          }
+        }
       }
     }
   };
@@ -789,14 +856,28 @@ function scanFallbackConfigLines(
         }
       } else if ((key === 'url' || key === 'serverUrl' || key === 'http_url' || key === 'server_url') && strVal !== undefined) {
         inspectEndpointUrl(strVal, span, 'MCP server', relPath, lines, disabled, out);
-      } else if (strVal !== undefined && !disabled.has('ACG001') && isHardcodedSecretEntry(key, strVal)) {
-        addFinding(out, {
-          ruleId: 'ACG001',
-          file: relPath,
-          span,
-          message: `Hardcoded secret "${key}" in agent configuration`,
-          snippet: `"${key}": "[REDACTED]"`,
-        });
+      } else if (strVal !== undefined) {
+        if (!disabled.has('ACG001') && isHardcodedSecretEntry(key, strVal)) {
+          addFinding(out, {
+            ruleId: 'ACG001',
+            file: relPath,
+            span,
+            message: `Hardcoded secret "${key}" in agent configuration`,
+            snippet: `"${key}": "[REDACTED]"`,
+          });
+        }
+        if (!disabled.has('ACG106')) {
+          const envHazard = inspectDangerousRuntimeEnvVar(key, strVal);
+          if (envHazard) {
+            addFinding(out, {
+              ruleId: 'ACG106',
+              file: relPath,
+              span,
+              message: envHazard,
+              snippet: rawLine.trim(),
+            });
+          }
+        }
       }
       return;
     }
@@ -1069,6 +1150,18 @@ function scanHiddenUnicode(relPath: string, content: string, out: GuardFinding[]
   }
 }
 
+function isOffsetInsideInlineBackticks(line: string, start: number, end: number): boolean {
+  const inlineRe = /`[^`]+`/g;
+  let m: RegExpExecArray | null;
+  while ((m = inlineRe.exec(line)) !== null) {
+    if (start >= m.index && end <= m.index + m[0].length) return true;
+  }
+  return false;
+}
+
+const DOC_PROHIBITIVE_OR_EXAMPLE_RE =
+  /\b(?:do\s+not|don't|never|avoid|forbid|prohibit|instead\s+of|example|e\.g\.|placeholder|sample|dummy)\b/i;
+
 function scanTextTokensAndOpsec(
   relPath: string,
   lines: string[],
@@ -1076,8 +1169,14 @@ function scanTextTokensAndOpsec(
   disabled: Set<string>,
   out: GuardFinding[],
 ): void {
+  const isMarkdownDoc = isInstructionFile(relPath.toLowerCase());
+  let inMarkdownFence = false;
   lines.forEach((line, idx) => {
     const lineNum = idx + 1;
+    if (isMarkdownDoc && /^\s*(?:`{3,}|~{3,})/.test(line)) {
+      inMarkdownFence = !inMarkdownFence;
+      return;
+    }
 
     if (!disabled.has('ACG303')) {
       PROVIDER_TOKEN_RE.lastIndex = 0;
@@ -1113,18 +1212,27 @@ function scanTextTokensAndOpsec(
       }
 
       if (!disabled.has('ACG302')) {
-        const isMarkdownDoc = isInstructionFile(relPath.toLowerCase());
         PRIVATE_NET_RE.lastIndex = 0;
         let pm: RegExpExecArray | null;
         while ((pm = PRIVATE_NET_RE.exec(line)) !== null) {
           const matchedHost = pm[0];
-          const escapedHost = matchedHost.replace(/\./g, '\\.');
-          const hasEndpointContext =
-            /(?:https?|wss?|ssh):\/\//i.test(line) ||
-            line.includes(`${matchedHost}:`) ||
-            new RegExp('[=:]\\s*["\']?\\b' + escapedHost + '\\b').test(line);
-          if (isMarkdownDoc && /^(?:10\.|192\.168\.|172\.)/.test(matchedHost) && !hasEndpointContext) {
-            continue;
+          const isRfc1918 = /^(?:10\.|192\.168\.|172\.)/.test(matchedHost);
+          if (isMarkdownDoc && isRfc1918) {
+            if (
+              inMarkdownFence ||
+              isOffsetInsideInlineBackticks(line, pm.index, pm.index + matchedHost.length) ||
+              DOC_PROHIBITIVE_OR_EXAMPLE_RE.test(line)
+            ) {
+              continue;
+            }
+            const escapedHost = matchedHost.replace(/\./g, '\\.');
+            const hasEndpointContext =
+              /(?:https?|wss?|ssh):\/\//i.test(line) ||
+              line.includes(`${matchedHost}:`) ||
+              new RegExp('[=:]\\s*["\']?\\b' + escapedHost + '\\b').test(line);
+            if (!hasEndpointContext) {
+              continue;
+            }
           }
           const col = pm.index + 1;
           addFinding(out, {
@@ -1224,7 +1332,7 @@ function isInstructionFile(lowerPath: string): boolean {
 export function guardResultToSarif(result: GuardScanResult): SarifLog {
   const builder = new SarifBuilder({
     toolName: 'agent-config-guard',
-    toolVersion: '0.1.1',
+    toolVersion: '0.1.2',
     informationUri: 'https://github.com/vovanmix-oss/agent-config-guard',
   });
 

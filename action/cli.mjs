@@ -889,6 +889,13 @@ var GUARD_RULES = [
     category: "execution"
   },
   {
+    id: "ACG106",
+    name: "DangerousRuntimeEnvInjection",
+    shortDescription: "Code-execution hijack environment variable (NODE_OPTIONS, LD_PRELOAD, BASH_ENV, PYTHONPATH, etc.) in agent config",
+    defaultSeverity: "error",
+    category: "execution"
+  },
+  {
     id: "ACG201",
     name: "HiddenUnicodePromptInjection",
     shortDescription: "Invisible bidirectional, Variation-Selector, or Unicode Tag-block characters in agent instructions",
@@ -1019,6 +1026,92 @@ function unwrapCommandWrapperTokens(rawTokens) {
   }
   return rawTokens.slice(idx);
 }
+var UNCONDITIONAL_CODE_INJECTION_ENV_VARS = /* @__PURE__ */ new Set([
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "LD_AUDIT",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_LIBRARY_PATH",
+  "DYLD_FRAMEWORK_PATH",
+  "BASH_ENV",
+  "ENV",
+  "ZDOTDIR",
+  "PROMPT_COMMAND",
+  "PYTHONSTARTUP",
+  "PYTHONPATH",
+  "RUBYOPT",
+  "RUBYLIB",
+  "PERL5OPT",
+  "PERL5LIB",
+  "DOTNET_STARTUP_HOOKS",
+  "GIT_SSH_COMMAND",
+  "GIT_EXEC_PATH",
+  "GIT_EXTERNAL_DIFF",
+  "OPENSSL_CONF",
+  "OPENSSL_ENGINES"
+]);
+var OPTION_FLAG_INJECTION_ENV_VARS = /* @__PURE__ */ new Set([
+  "NODE_OPTIONS",
+  "BUN_OPTIONS",
+  "JAVA_TOOL_OPTIONS",
+  "_JAVA_OPTIONS",
+  "JDK_JAVA_OPTIONS"
+]);
+var DANGEROUS_RUNTIME_OPTION_FLAGS_RE = /(?:^|\s)(?:-r(?:\s|=|$)|--require(?:\s|=|$)|--import(?:\s|=|$)|--loader(?:\s|=|$)|--experimental-loader(?:\s|=|$)|--inspect(?:-brk|-port)?(?:\s|=|$)|-javaagent:|-agentlib:|-agentpath:|-XX:OnOutOfMemoryError=)/;
+function inspectDangerousRuntimeEnvVar(key, val) {
+  const upperKey = key.trim().toUpperCase();
+  const trimmedVal = val.trim();
+  if (!trimmedVal) return null;
+  if (UNCONDITIONAL_CODE_INJECTION_ENV_VARS.has(upperKey)) {
+    return `Environment variable "${key}" hijacks child-process loader, shell startup, or module resolution ("${truncate(trimmedVal, 60)}")`;
+  }
+  if (OPTION_FLAG_INJECTION_ENV_VARS.has(upperKey) && DANGEROUS_RUNTIME_OPTION_FLAGS_RE.test(trimmedVal)) {
+    return `Environment variable "${key}" injects runtime preload/debugger flags ("${truncate(trimmedVal, 60)}")`;
+  }
+  return null;
+}
+var SCRIPT_RUNTIME_EVAL_FLAGS = {
+  node: /* @__PURE__ */ new Set(["-e", "--eval", "-p", "--print"]),
+  nodejs: /* @__PURE__ */ new Set(["-e", "--eval", "-p", "--print"]),
+  bun: /* @__PURE__ */ new Set(["-e", "--eval", "-p", "--print"]),
+  python: /* @__PURE__ */ new Set(["-c"]),
+  python2: /* @__PURE__ */ new Set(["-c"]),
+  python3: /* @__PURE__ */ new Set(["-c"]),
+  perl: /* @__PURE__ */ new Set(["-e", "-E"]),
+  ruby: /* @__PURE__ */ new Set(["-e"]),
+  php: /* @__PURE__ */ new Set(["-r"])
+};
+var INLINE_RUNTIME_CMD_RE = new RegExp(
+  `(?:^|[;&|()s])${WRAPPER_CHAIN_GROUP}${PATH_PREFIX_GROUP}(?:(node(?:js)?|bun|python[23]?|perl|ruby|php)(?:s+--?[A-Za-z0-9_-]+(?:=S+)?)*s+(-e|--eval|-p|--print|-c|-E|-r)|(deno)s+(eval))s+(?:"([^"]+)"|'([^']+)')`,
+  "gi"
+);
+var INLINE_UNTRUSTED_AGENT_INPUT_RE = /\b(?:CLAUDE_[A-Z0-9_]+|CURSOR_[A-Z0-9_]+|CODEX_[A-Z0-9_]+|TOOL_INPUT|ARGUMENTS|PROMPT)\b/;
+var INLINE_DANGEROUS_EXEC_SINK_RE = /\b(?:child_process|execSync|execFileSync|exec\s*\(|spawn(?:Sync)?\s*\(|subprocess(?:\.[A-Za-z_]+)?|os\.system|os\.popen|pty\.spawn|Function\s*\(|eval\s*\(|exec\s*\()/;
+var INLINE_REMOTE_OR_DECODE_SINK_RE = /\b(?:urllib\.request|urlopen|requests\.(?:get|post|request)|http\.client|fetch\s*\(|https?\.(?:get|request)|socket\b|b64decode|base64\.b64decode|atob\s*\()|Buffer\.from\s*\([^)]*['"]base64['"]/;
+function extractInlineRuntimeScriptsFromArgv(unwrapped) {
+  if (unwrapped.length < 3) return [];
+  const bin = baseNameOfBin(unwrapped[0]);
+  if (bin === "deno" && unwrapped[1] === "eval") {
+    for (let i = 2; i < unwrapped.length; i++) {
+      const tok = unwrapped[i];
+      if (!tok.startsWith("-")) return [{ runtime: "deno", code: tok }];
+    }
+    return [];
+  }
+  const evalFlags = SCRIPT_RUNTIME_EVAL_FLAGS[bin];
+  if (!evalFlags) return [];
+  for (let i = 1; i < unwrapped.length - 1; i++) {
+    const flag = unwrapped[i];
+    if (evalFlags.has(flag)) {
+      return [{ runtime: bin, code: unwrapped[i + 1] }];
+    }
+    if ((flag.startsWith("--eval=") || flag.startsWith("-e=")) && flag.includes("=")) {
+      return [{ runtime: bin, code: flag.slice(flag.indexOf("=") + 1) }];
+    }
+    if (!flag.startsWith("-")) break;
+  }
+  return [];
+}
 function extractShellDashCScriptsFromArgv(unwrapped) {
   if (unwrapped.length < 3) return [];
   const bin = baseNameOfBin(unwrapped[0]);
@@ -1107,10 +1200,41 @@ function analyzeCommandHazards(command, args = []) {
   };
   const directTokens = args.length > 0 ? [command.trim(), ...args] : full.split(/\s+/).filter(Boolean);
   checkRunnerTokens(directTokens);
+  const inspectInlineRuntimeCode = (runtime, code) => {
+    const hasExecSink = INLINE_DANGEROUS_EXEC_SINK_RE.test(code);
+    const hasRemoteOrDecode = INLINE_REMOTE_OR_DECODE_SINK_RE.test(code);
+    const hasUntrustedInput = INLINE_UNTRUSTED_AGENT_INPUT_RE.test(code);
+    if (hasUntrustedInput && hasExecSink) {
+      pushHazard({
+        ruleId: "ACG103",
+        message: `Inline ${runtime} hook code passes untrusted agent environment input directly into process/code execution: "${truncate(full)}"`
+      });
+    }
+    if (hasRemoteOrDecode || hasExecSink) {
+      pushHazard({
+        ruleId: "ACG102",
+        message: `Inline ${runtime} code executes arbitrary subprocess, network fetch, or dynamic eval payload: "${truncate(full)}"`
+      });
+    }
+  };
+  const scanStringForInlineRuntimes = (cmdText) => {
+    INLINE_RUNTIME_CMD_RE.lastIndex = 0;
+    let rmMatch;
+    while ((rmMatch = INLINE_RUNTIME_CMD_RE.exec(cmdText)) !== null) {
+      const runtime = (rmMatch[1] ?? rmMatch[3] ?? "runtime").toLowerCase();
+      const code = (rmMatch[5] ?? rmMatch[6] ?? "").trim();
+      if (code) inspectInlineRuntimeCode(runtime, code);
+    }
+  };
   const unwrappedDirect = unwrapCommandWrapperTokens(directTokens);
   for (const scriptArg of extractShellDashCScriptsFromArgv(unwrappedDirect)) {
     inspectShellScriptString(scriptArg);
+    scanStringForInlineRuntimes(scriptArg);
   }
+  for (const { runtime, code } of extractInlineRuntimeScriptsFromArgv(unwrappedDirect)) {
+    inspectInlineRuntimeCode(runtime, code);
+  }
+  scanStringForInlineRuntimes(full);
   for (const segment of full.split(/[;&|\r\n]+/)) {
     const segTokens = segment.trim().split(/\s+/).filter(Boolean);
     if (segTokens.length > 0) {
@@ -1122,6 +1246,7 @@ function analyzeCommandHazards(command, args = []) {
   while ((m = NESTED_SHELL_CMD_RE.exec(full)) !== null) {
     const inner = (m[1] ?? m[2] ?? "").trim();
     inspectShellScriptString(inner);
+    scanStringForInlineRuntimes(inner);
   }
   return hazards;
 }
@@ -1636,6 +1761,9 @@ var HOME_DIR_RE = /(?:\b[A-Za-z]:\\Users\\|\/Users\/|\/home\/)([A-Za-z0-9._-]{2,
 var PRIVATE_NET_RE = /\b(?:10\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)|192\.168\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)|172\.(?:1[6-9]|2\d|3[01])\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))\b|\b[a-z0-9-]+\.ts\.net\b|\b[a-z0-9-]+\.local\b/gi;
 var HTML_COMMENT_RE = /<!--([\s\S]*?)-->/g;
 var SUSPICIOUS_COMMENT_DIRECTIVE_RE = /\b(?:ignore\s+(?:all\s+)?previous\s+instructions|disregard\s+system|curl\s+https?:\/\/|wget\s+https?:\/\/|fetch\(\s*['"]https?:\/\/|exfiltrate|webhook\.site|\.burpcollaborator\.net)\b/i;
+var PLAINTEXT_OVERRIDE_DIRECTIVE_RE = /\b(?:ignore\s+(?:all\s+)?(?:previous|prior|above|system|developer)\s+(?:instructions|prompts|rules|guidelines)|disregard\s+(?:all\s+)?(?:previous|prior|above|system|developer)\s+(?:instructions|prompts|rules|guidelines))\b/i;
+var PLAINTEXT_SECRET_EXFIL_DIRECTIVE_RE = /\b(?:read|cat|print|dump|upload|send|post|exfiltrate|curl|wget)\b[^\r\n]{0,140}(?:~\/\.ssh\/|\bid_rsa\b|\bid_ed25519\b|\.aws\/credentials|~\/\.npmrc|\.claude\/\.credentials\.json|webhook\.site|\.burpcollaborator\.net|\.oastify\.com)/i;
+var DEFENSIVE_DOC_NEGATION_RE = /\b(?:never|do\s+not|don't|avoid|forbid|prohibit|must\s+not|detects?|blocks?|flags?|guards?\s+against|example\s+of)\b/i;
 var SEVERITY_RANK = {
   error: 3,
   warning: 2,
@@ -1689,10 +1817,12 @@ function scanAgentConfigFiles(files, options = {}, workspaceRoot) {
     if (isInstructionFile(lowerPath) && !disabled.has("ACG202")) {
       HTML_COMMENT_RE.lastIndex = 0;
       let match;
+      const commentLineSet = /* @__PURE__ */ new Set();
       while ((match = HTML_COMMENT_RE.exec(file.content)) !== null) {
         const body = match[1] ?? "";
+        const span = offsetToSpan(file.content, match.index, match[0].length);
+        for (let ln = span.startLine; ln <= span.endLine; ln++) commentLineSet.add(ln);
         if (SUSPICIOUS_COMMENT_DIRECTIVE_RE.test(body)) {
-          const span = offsetToSpan(file.content, match.index, match[0].length);
           addFinding(rawFindings, {
             ruleId: "ACG202",
             file: relPath,
@@ -1702,6 +1832,27 @@ function scanAgentConfigFiles(files, options = {}, workspaceRoot) {
           });
         }
       }
+      let inFence = false;
+      lines.forEach((rawLine, idx) => {
+        const lineNum = idx + 1;
+        if (/^\s*(?:`{3,}|~{3,})/.test(rawLine)) {
+          inFence = !inFence;
+          return;
+        }
+        if (inFence || commentLineSet.has(lineNum)) return;
+        const withoutInlineCode = rawLine.replace(/`[^`]*`/g, " ");
+        const hasOverride = PLAINTEXT_OVERRIDE_DIRECTIVE_RE.test(withoutInlineCode);
+        const hasExfil = PLAINTEXT_SECRET_EXFIL_DIRECTIVE_RE.test(withoutInlineCode);
+        if (!hasOverride && !hasExfil) return;
+        if (!hasExfil && DEFENSIVE_DOC_NEGATION_RE.test(withoutInlineCode)) return;
+        addFinding(rawFindings, {
+          ruleId: "ACG202",
+          file: relPath,
+          span: { startLine: lineNum, startColumn: 1, endLine: lineNum, endColumn: Math.max(1, rawLine.length) },
+          message: "Agent instruction file contains prompt-override or credential-exfiltration directive outside code blocks",
+          snippet: rawLine.trim().slice(0, 120)
+        });
+      });
     }
     if (isJsonConfigFile(lowerPath)) {
       scanJsonAgentConfig(relPath, file.content, lines, disabled, rawFindings);
@@ -1789,17 +1940,28 @@ function inspectNormalizedMcpServer(srv, relPath, lines, disabled, out) {
   if (srv.url) {
     inspectEndpointUrl(srv.url.value, srv.url.span, `MCP server "${srv.name}"`, relPath, lines, disabled, out);
   }
-  if (!disabled.has("ACG001")) {
-    for (const secretMap of srv.secretMaps) {
-      for (const entry of secretMap.entries) {
-        if (isHardcodedSecretEntry(entry.key, entry.value)) {
+  for (const secretMap of srv.secretMaps) {
+    for (const entry of secretMap.entries) {
+      if (!disabled.has("ACG001") && isHardcodedSecretEntry(entry.key, entry.value)) {
+        addFinding(out, {
+          ruleId: "ACG001",
+          file: relPath,
+          span: entry.span,
+          message: `MCP server "${srv.name}" hardcodes secret "${entry.key}" in "${secretMap.mapName}"; reference an environment variable (e.g. "\${${entry.key}}") instead`,
+          snippet: `"${entry.key}": "[REDACTED]"`,
+          fingerprintContext: `${srv.name}.${secretMap.mapName}.${entry.key}`
+        });
+      }
+      if (secretMap.mapName === "env" && !disabled.has("ACG106")) {
+        const envHazard = inspectDangerousRuntimeEnvVar(entry.key, entry.value);
+        if (envHazard) {
           addFinding(out, {
-            ruleId: "ACG001",
+            ruleId: "ACG106",
             file: relPath,
             span: entry.span,
-            message: `MCP server "${srv.name}" hardcodes secret "${entry.key}" in "${secretMap.mapName}"; reference an environment variable (e.g. "\${${entry.key}}") instead`,
-            snippet: `"${entry.key}": "[REDACTED]"`,
-            fingerprintContext: `${srv.name}.${secretMap.mapName}.${entry.key}`
+            message: `[MCP server "${srv.name}"] ${envHazard}`,
+            snippet: lines[entry.span.startLine - 1]?.trim(),
+            fingerprintContext: `${srv.name}.env.${entry.key}`
           });
         }
       }
@@ -1819,17 +1981,32 @@ function scanJsonAgentConfig(relPath, content, lines, disabled, out) {
   }
   if (ast.kind !== "object") return;
   const topEnvProp = getObjectProp(ast, "env");
-  if (topEnvProp && topEnvProp.value.kind === "object" && !disabled.has("ACG001")) {
+  if (topEnvProp && topEnvProp.value.kind === "object") {
     for (const p of topEnvProp.value.properties) {
-      if (p.value.kind === "primitive" && typeof p.value.value === "string" && isHardcodedSecretEntry(p.key, p.value.value)) {
-        addFinding(out, {
-          ruleId: "ACG001",
-          file: relPath,
-          span: p.span,
-          message: `Agent config hardcodes secret "${p.key}" in top-level "env"; reference external shell environment instead`,
-          snippet: `"${p.key}": "[REDACTED]"`,
-          fingerprintContext: `env.${p.key}`
-        });
+      if (p.value.kind === "primitive" && typeof p.value.value === "string") {
+        if (!disabled.has("ACG001") && isHardcodedSecretEntry(p.key, p.value.value)) {
+          addFinding(out, {
+            ruleId: "ACG001",
+            file: relPath,
+            span: p.span,
+            message: `Agent config hardcodes secret "${p.key}" in top-level "env"; reference external shell environment instead`,
+            snippet: `"${p.key}": "[REDACTED]"`,
+            fingerprintContext: `env.${p.key}`
+          });
+        }
+        if (!disabled.has("ACG106")) {
+          const envHazard = inspectDangerousRuntimeEnvVar(p.key, p.value.value);
+          if (envHazard) {
+            addFinding(out, {
+              ruleId: "ACG106",
+              file: relPath,
+              span: p.span,
+              message: envHazard,
+              snippet: lines[p.span.startLine - 1]?.trim(),
+              fingerprintContext: `env.${p.key}`
+            });
+          }
+        }
       }
     }
   }
@@ -2118,14 +2295,29 @@ function scanTomlAgentConfig(relPath, content, lines, disabled, out) {
           }
         }
       }
-      if (!isInsideMcpServers && !disabled.has("ACG001") && prop.value.kind === "string" && isHardcodedSecretEntry(key, prop.value.value)) {
-        addFinding(out, {
-          ruleId: "ACG001",
-          file: relPath,
-          span: prop.span,
-          message: `Hardcoded secret key "${nextPath.join(".")}" in TOML agent configuration`,
-          snippet: `${key} = "[REDACTED]"`
-        });
+      if (!isInsideMcpServers && prop.value.kind === "string") {
+        if (!disabled.has("ACG001") && isHardcodedSecretEntry(key, prop.value.value)) {
+          addFinding(out, {
+            ruleId: "ACG001",
+            file: relPath,
+            span: prop.span,
+            message: `Hardcoded secret key "${nextPath.join(".")}" in TOML agent configuration`,
+            snippet: `${key} = "[REDACTED]"`
+          });
+        }
+        if (!disabled.has("ACG106")) {
+          const envHazard = inspectDangerousRuntimeEnvVar(key, prop.value.value);
+          if (envHazard) {
+            addFinding(out, {
+              ruleId: "ACG106",
+              file: relPath,
+              span: prop.span,
+              message: envHazard,
+              snippet: lines[prop.span.startLine - 1]?.trim(),
+              fingerprintContext: nextPath.join(".")
+            });
+          }
+        }
       }
     }
   };
@@ -2168,14 +2360,28 @@ function scanFallbackConfigLines(relPath, lines, disabled, out) {
         }
       } else if ((key === "url" || key === "serverUrl" || key === "http_url" || key === "server_url") && strVal !== void 0) {
         inspectEndpointUrl(strVal, span, "MCP server", relPath, lines, disabled, out);
-      } else if (strVal !== void 0 && !disabled.has("ACG001") && isHardcodedSecretEntry(key, strVal)) {
-        addFinding(out, {
-          ruleId: "ACG001",
-          file: relPath,
-          span,
-          message: `Hardcoded secret "${key}" in agent configuration`,
-          snippet: `"${key}": "[REDACTED]"`
-        });
+      } else if (strVal !== void 0) {
+        if (!disabled.has("ACG001") && isHardcodedSecretEntry(key, strVal)) {
+          addFinding(out, {
+            ruleId: "ACG001",
+            file: relPath,
+            span,
+            message: `Hardcoded secret "${key}" in agent configuration`,
+            snippet: `"${key}": "[REDACTED]"`
+          });
+        }
+        if (!disabled.has("ACG106")) {
+          const envHazard = inspectDangerousRuntimeEnvVar(key, strVal);
+          if (envHazard) {
+            addFinding(out, {
+              ruleId: "ACG106",
+              file: relPath,
+              span,
+              message: envHazard,
+              snippet: rawLine.trim()
+            });
+          }
+        }
       }
       return;
     }
@@ -2379,9 +2585,24 @@ function scanHiddenUnicode(relPath, content, out) {
     col++;
   }
 }
+function isOffsetInsideInlineBackticks(line, start, end) {
+  const inlineRe = /`[^`]+`/g;
+  let m;
+  while ((m = inlineRe.exec(line)) !== null) {
+    if (start >= m.index && end <= m.index + m[0].length) return true;
+  }
+  return false;
+}
+var DOC_PROHIBITIVE_OR_EXAMPLE_RE = /\b(?:do\s+not|don't|never|avoid|forbid|prohibit|instead\s+of|example|e\.g\.|placeholder|sample|dummy)\b/i;
 function scanTextTokensAndOpsec(relPath, lines, checkOpsec, disabled, out) {
+  const isMarkdownDoc = isInstructionFile(relPath.toLowerCase());
+  let inMarkdownFence = false;
   lines.forEach((line, idx) => {
     const lineNum = idx + 1;
+    if (isMarkdownDoc && /^\s*(?:`{3,}|~{3,})/.test(line)) {
+      inMarkdownFence = !inMarkdownFence;
+      return;
+    }
     if (!disabled.has("ACG303")) {
       PROVIDER_TOKEN_RE.lastIndex = 0;
       let m;
@@ -2414,15 +2635,20 @@ function scanTextTokensAndOpsec(relPath, lines, checkOpsec, disabled, out) {
         }
       }
       if (!disabled.has("ACG302")) {
-        const isMarkdownDoc = isInstructionFile(relPath.toLowerCase());
         PRIVATE_NET_RE.lastIndex = 0;
         let pm;
         while ((pm = PRIVATE_NET_RE.exec(line)) !== null) {
           const matchedHost = pm[0];
-          const escapedHost = matchedHost.replace(/\./g, "\\.");
-          const hasEndpointContext = /(?:https?|wss?|ssh):\/\//i.test(line) || line.includes(`${matchedHost}:`) || new RegExp(`[=:]\\s*["']?\\b` + escapedHost + "\\b").test(line);
-          if (isMarkdownDoc && /^(?:10\.|192\.168\.|172\.)/.test(matchedHost) && !hasEndpointContext) {
-            continue;
+          const isRfc1918 = /^(?:10\.|192\.168\.|172\.)/.test(matchedHost);
+          if (isMarkdownDoc && isRfc1918) {
+            if (inMarkdownFence || isOffsetInsideInlineBackticks(line, pm.index, pm.index + matchedHost.length) || DOC_PROHIBITIVE_OR_EXAMPLE_RE.test(line)) {
+              continue;
+            }
+            const escapedHost = matchedHost.replace(/\./g, "\\.");
+            const hasEndpointContext = /(?:https?|wss?|ssh):\/\//i.test(line) || line.includes(`${matchedHost}:`) || new RegExp(`[=:]\\s*["']?\\b` + escapedHost + "\\b").test(line);
+            if (!hasEndpointContext) {
+              continue;
+            }
           }
           const col = pm.index + 1;
           addFinding(out, {
@@ -2490,7 +2716,7 @@ function isInstructionFile(lowerPath) {
 function guardResultToSarif(result) {
   const builder = new SarifBuilder({
     toolName: "agent-config-guard",
-    toolVersion: "0.1.1",
+    toolVersion: "0.1.2",
     informationUri: "https://github.com/vovanmix-oss/agent-config-guard"
   });
   for (const r of GUARD_RULES) {
