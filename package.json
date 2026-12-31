@@ -14,7 +14,7 @@
     }
   },
   "bin": {
-    "agent-config-guard": "./dist/cli.js"
+    "agent-config-guard": "dist/cli.js"
   },
   "files": [
     "dist",
