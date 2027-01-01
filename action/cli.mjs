@@ -2,7 +2,7 @@
 
 // src/cli.ts
 import { realpathSync } from "node:fs";
-import { mkdir, readFile as readFile2, writeFile } from "node:fs/promises";
+import { mkdir, readFile as readFile2, writeFile as writeFile2 } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -231,7 +231,10 @@ var SarifBuilder = class {
       tool: {
         driver: {
           name: this.opts.toolName,
-          ...this.opts.toolVersion ? { version: this.opts.toolVersion, semanticVersion: this.opts.toolVersion } : {},
+          ...this.opts.toolVersion ? {
+            version: this.opts.toolVersion,
+            .../^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(this.opts.toolVersion) ? { semanticVersion: this.opts.toolVersion } : {}
+          } : {},
           ...this.opts.informationUri ? { informationUri: this.opts.informationUri } : {},
           ...this.opts.organization ? { organization: this.opts.organization } : {},
           ...rules.length > 0 ? { rules } : {}
@@ -264,19 +267,32 @@ var SarifBuilder = class {
     };
   }
 };
+function resolveEffectiveResultLevel(res, run, rulesById) {
+  if (res.level !== void 0)
+    return res.level;
+  const indexedRule = res.ruleIndex !== void 0 ? run.tool.driver.rules?.[res.ruleIndex] : void 0;
+  const rule = indexedRule ?? (res.ruleId ? rulesById ? rulesById.get(res.ruleId) : run.tool.driver.rules?.find((r) => r.id === res.ruleId) : void 0);
+  return rule?.defaultConfiguration?.level ?? "warning";
+}
+function getResultMessageText(res) {
+  const msg = res.message;
+  return msg?.text ?? msg?.id ?? "";
+}
 function sarifToGitHubAnnotations(log) {
   const lines = [];
   for (const run of log.runs) {
     const toolName = run.tool.driver.name;
+    const rulesById = new Map((run.tool.driver.rules ?? []).map((r) => [r.id, r]));
     for (const res of run.results) {
       if (res.suppressions && res.suppressions.length > 0)
         continue;
-      if (res.level === "none" || res.kind === "pass" || res.kind === "notApplicable")
+      const effectiveLevel = resolveEffectiveResultLevel(res, run, rulesById);
+      if (effectiveLevel === "none" || res.kind === "pass" || res.kind === "notApplicable")
         continue;
-      const severity = res.level === "error" ? "error" : res.level === "note" ? "notice" : "warning";
+      const severity = effectiveLevel === "error" ? "error" : effectiveLevel === "note" ? "notice" : "warning";
       const loc = res.locations?.[0]?.physicalLocation;
       const params = [];
-      if (loc?.artifactLocation.uri) {
+      if (loc?.artifactLocation?.uri) {
         let decodedUri = loc.artifactLocation.uri;
         try {
           decodedUri = decodeURIComponent(decodedUri);
@@ -299,7 +315,7 @@ function sarifToGitHubAnnotations(log) {
       const effectiveRuleId = res.ruleId ?? (res.ruleIndex !== void 0 ? run.tool.driver.rules?.[res.ruleIndex]?.id : void 0) ?? "rule";
       params.push(`title=${escapeActionProperty(`${toolName} (${effectiveRuleId})`)}`);
       const paramBlock = params.length > 0 ? ` ${params.join(",")}` : "";
-      lines.push(`::${severity}${paramBlock}::${escapeActionData(res.message.text)}`);
+      lines.push(`::${severity}${paramBlock}::${escapeActionData(getResultMessageText(res))}`);
     }
   }
   return lines;
@@ -497,17 +513,18 @@ function sarifToJUnit(log, options) {
   const builder = new JUnitBuilder("SARIF Static Analysis");
   for (const run of log.runs) {
     const toolName = run.tool.driver.name;
+    const rulesById = new Map((run.tool.driver.rules ?? []).map((r) => [r.id, r]));
     const cases = [];
     const triggeredRules = /* @__PURE__ */ new Set();
     for (const res of run.results) {
       const effectiveRuleId = res.ruleId ?? (res.ruleIndex !== void 0 ? run.tool.driver.rules?.[res.ruleIndex]?.id : void 0) ?? "unknown-rule";
       triggeredRules.add(effectiveRuleId);
       const loc = res.locations?.[0]?.physicalLocation;
-      const uri = loc?.artifactLocation.uri;
+      const uri = loc?.artifactLocation?.uri;
       const line = loc?.region?.startLine;
       const col = loc?.region?.startColumn;
       const locLabel = uri ? `${uri}${line ? `:${line}` : ""}${col ? `:${col}` : ""}` : "global";
-      const level = res.level ?? "warning";
+      const level = resolveEffectiveResultLevel(res, run, rulesById);
       const isSuppressed = Boolean(res.suppressions && res.suppressions.length > 0);
       if (isSuppressed) {
         cases.push({
@@ -525,7 +542,7 @@ function sarifToJUnit(log, options) {
           `Rule: ${effectiveRuleId}`,
           `Severity: ${level}`,
           `Location: ${locLabel}`,
-          `Message: ${res.message.text}`
+          `Message: ${res.message?.text ?? res.message?.id ?? ""}`
         ];
         if (loc?.region?.snippet?.text) {
           detailsLines.push(`Snippet: ${loc.region.snippet.text}`);
@@ -537,7 +554,7 @@ function sarifToJUnit(log, options) {
           ...line !== void 0 ? { line } : {},
           failures: [
             {
-              message: res.message.text,
+              message: res.message?.text ?? res.message?.id ?? "",
               type: `${level}:${effectiveRuleId}`,
               details: detailsLines.join("\n")
             }
@@ -2748,6 +2765,10 @@ function guardResultToJUnit(result, failOn = "error") {
   return sarifToJUnit(guardResultToSarif(result), { failOnLevel: failOn });
 }
 
+// src/fixer.ts
+import { isAbsolute, join as join2 } from "node:path";
+import { writeFile } from "node:fs/promises";
+
 // src/workspace.ts
 import { readdir, readFile, stat } from "node:fs/promises";
 import { join, relative } from "node:path";
@@ -2860,16 +2881,101 @@ function createBaselineFromResult(result) {
   };
 }
 
+// src/fixer.ts
+var LOCAL_HOSTS = /* @__PURE__ */ new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+function fixMcpJsonContent(filePath, rawContent) {
+  const lower = filePath.toLowerCase();
+  if (!lower.endsWith(".json")) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(rawContent);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const root = parsed;
+  const containers = [root["mcpServers"], root["servers"]].filter(
+    (c) => Boolean(c && typeof c === "object" && !Array.isArray(c))
+  );
+  if (containers.length === 0) return null;
+  const changes = [];
+  for (const servers of containers) {
+    for (const [name, entry] of Object.entries(servers)) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const srv = entry;
+      if (srv["command"] === "npx" && Array.isArray(srv["args"])) {
+        const args = srv["args"].filter((a) => typeof a === "string");
+        if (args.length > 0 && !args.includes("-y") && !args.includes("--yes")) {
+          srv["args"] = ["-y", ...args];
+          changes.push(`Added "-y" non-interactive flag to npx server "${name}"`);
+        }
+      }
+      for (const urlKey of ["url", "httpUrl", "serverUrl"]) {
+        const val = srv[urlKey];
+        if (typeof val === "string" && val.startsWith("http://")) {
+          try {
+            const u = new URL(val);
+            if (!LOCAL_HOSTS.has(u.hostname)) {
+              u.protocol = "https:";
+              srv[urlKey] = u.toString();
+              changes.push(`Upgraded insecure remote MCP endpoint on "${name}" to HTTPS`);
+            }
+          } catch {
+          }
+        }
+      }
+    }
+  }
+  if (changes.length === 0) return null;
+  return {
+    file: filePath,
+    changes,
+    updatedContent: JSON.stringify(parsed, null, 2) + "\n"
+  };
+}
+async function fixWorkspaceDirectory(targetPath, options = {}) {
+  const { rootDir, files } = await discoverAgentFiles(targetPath);
+  const edits = [];
+  for (const f of files) {
+    const edit = fixMcpJsonContent(f.path, f.content);
+    if (edit) {
+      edits.push(edit);
+      if (!options.dryRun) {
+        await writeFile(isAbsolute(f.path) ? f.path : join2(rootDir, f.path), edit.updatedContent, "utf8");
+      }
+    }
+  }
+  return edits;
+}
+function formatGuardMarkdownReport(res) {
+  const lines = [
+    "<!-- vovanmix-oss:agent-config-guard -->",
+    `### Agent Config Guard Security Audit (${res.passed ? "PASSED" : "FAILED"})`,
+    "",
+    `Scanned **${res.scannedFiles.length}** AI/MCP config file(s) \u2014 **${res.findings.length}** finding(s).`,
+    ""
+  ];
+  if (res.findings.length > 0) {
+    lines.push("| Severity | Rule | Location | Finding |", "| :--- | :--- | :--- | :--- |");
+    for (const f of res.findings.slice(0, 25)) {
+      lines.push(`| **${f.severity.toUpperCase()}** | \`${f.ruleId}\` | \`${f.file}:${f.span.startLine}\` | ${f.message.replace(/\|/g, "\\|")} |`);
+    }
+    lines.push("", "> Run `npx agent-config-guard fix` locally to auto-remediate safe MCP transport & `npx -y` issues.");
+  }
+  return lines.join("\n") + "\n";
+}
+
 // src/cli.ts
 var HELP = `agent-config-guard \u2014 Static security, hook-injection & OPSEC scanner for AI coding configs
 
 Usage:
   agent-config-guard scan [dir-or-file] [--format text|json|sarif|junit|github] [--fail-on error|warning|note] [--baseline .agent-guard-baseline.json] [--sarif-out <report.sarif>] [--no-opsec] [-o <out>]
   agent-config-guard baseline [dir-or-file] [--no-opsec] [-o .agent-guard-baseline.json]
+  agent-config-guard fix [dir-or-file] [--dry-run]
 `;
 var VALUE_FLAGS = /* @__PURE__ */ new Set(["--format", "--fail-on", "--baseline", "--sarif-out", "-o", "--output"]);
-var BOOL_FLAGS = /* @__PURE__ */ new Set(["--no-opsec", "-h", "--help"]);
-var VALID_FORMATS = /* @__PURE__ */ new Set(["text", "json", "sarif", "junit", "github"]);
+var BOOL_FLAGS = /* @__PURE__ */ new Set(["--no-opsec", "--dry-run", "--github-summary", "-h", "--help"]);
+var VALID_FORMATS = /* @__PURE__ */ new Set(["text", "json", "sarif", "junit", "github", "markdown"]);
 var VALID_FAIL_ON = /* @__PURE__ */ new Set(["error", "warning", "note"]);
 function normalizeArgv(argv) {
   const out = [];
@@ -2891,12 +2997,14 @@ async function runCli(rawArgv) {
   }
   try {
     const cmd = argv[0] && !argv[0].startsWith("-") ? argv[0] : "scan";
-    if (cmd !== "scan" && cmd !== "baseline") {
+    if (cmd !== "scan" && cmd !== "baseline" && cmd !== "fix") {
       throw new Error(`Unknown command "${cmd}". Run with --help for usage.`);
     }
     const args = argv[0] === cmd ? argv.slice(1) : argv;
     const flags = /* @__PURE__ */ new Map();
     let checkOpsec = true;
+    let dryRun = false;
+    let writeGhSummary = Boolean(process.env["GITHUB_STEP_SUMMARY"]);
     const positional = [];
     for (let i = 0; i < args.length; i++) {
       const tok = args[i];
@@ -2911,6 +3019,8 @@ async function runCli(rawArgv) {
         flags.set(tok, val);
       } else if (BOOL_FLAGS.has(tok)) {
         if (tok === "--no-opsec") checkOpsec = false;
+        if (tok === "--dry-run") dryRun = true;
+        if (tok === "--github-summary") writeGhSummary = true;
       } else if (tok.startsWith("-")) {
         throw new Error(`Unknown flag "${tok}"`);
       } else {
@@ -2919,12 +3029,24 @@ async function runCli(rawArgv) {
     }
     const target = positional[0] ?? ".";
     const outPath = flags.get("-o") ?? flags.get("--output");
+    if (cmd === "fix") {
+      const edits = await fixWorkspaceDirectory(target, { dryRun });
+      if (edits.length === 0) {
+        process.stdout.write("agent-config-guard fix: no auto-fixable MCP JSON issues found.\n");
+      } else {
+        for (const e of edits) {
+          process.stdout.write(`${dryRun ? "[DRY-RUN] " : "[FIXED] "}${e.file}: ${e.changes.join("; ")}
+`);
+        }
+      }
+      return 0;
+    }
     if (cmd === "baseline") {
       const res2 = await scanWorkspaceDirectory(target, { checkOpsec });
       const base = createBaselineFromResult(res2);
       const dest = outPath ?? ".agent-guard-baseline.json";
       await mkdir(dirname(dest), { recursive: true });
-      await writeFile(dest, JSON.stringify(base, null, 2) + "\n", "utf8");
+      await writeFile2(dest, JSON.stringify(base, null, 2) + "\n", "utf8");
       process.stdout.write(`Wrote baseline with ${base.ignoredFingerprints.length} fingerprint(s) -> ${dest}
 `);
       return 0;
@@ -2948,7 +3070,7 @@ async function runCli(rawArgv) {
     if (sarifOutPath) {
       const sarifJson = JSON.stringify(guardResultToSarif(res), null, 2) + "\n";
       await mkdir(dirname(sarifOutPath), { recursive: true });
-      await writeFile(sarifOutPath, sarifJson, "utf8");
+      await writeFile2(sarifOutPath, sarifJson, "utf8");
     }
     let rendered = "";
     if (format === "json") {
@@ -2957,6 +3079,8 @@ async function runCli(rawArgv) {
       rendered = JSON.stringify(guardResultToSarif(res), null, 2) + "\n";
     } else if (format === "junit") {
       rendered = serializeJUnit(guardResultToJUnit(res, failOn));
+    } else if (format === "markdown") {
+      rendered = formatGuardMarkdownReport(res);
     } else if (format === "github") {
       const lines = sarifToGitHubAnnotations(guardResultToSarif(res));
       rendered = lines.length > 0 ? lines.join("\n") + "\n" : "";
@@ -2974,9 +3098,12 @@ ${res.findings.length} finding(s) across ${res.scannedFiles.length} file(s)
 `;
       }
     }
+    if (writeGhSummary && process.env["GITHUB_STEP_SUMMARY"]) {
+      await writeFile2(process.env["GITHUB_STEP_SUMMARY"], formatGuardMarkdownReport(res), { encoding: "utf8", flag: "a" });
+    }
     if (outPath) {
       await mkdir(dirname(outPath), { recursive: true });
-      await writeFile(outPath, rendered, "utf8");
+      await writeFile2(outPath, rendered, "utf8");
     } else if (rendered) {
       process.stdout.write(rendered);
     }
