@@ -1,0 +1,16 @@
+# agent-config-guard
+
+Static security, hook-injection, MCP supply-chain, and OPSEC scanner for AI coding agent configs (`CLAUDE.md`, `.cursorrules`, `.mcp.json`, `.claude/settings.json`, `AGENTS.md`, `SKILL.md`).
+
+## Install
+`npm install -D agent-config-guard` (or `npx agent-config-guard scan .`)
+
+## CLI
+- `agent-config-guard scan [dir-or-file] [--format text|json|sarif|junit|github|markdown] [--fail-on error|warning|note] [--baseline <file>] [--sarif-out <file>] [--no-opsec] [-o <out>]`
+- `agent-config-guard baseline [dir-or-file] [--no-opsec] [-o .agent-guard-baseline.json]`
+- `agent-config-guard fix [dir-or-file] [--dry-run]`
+
+## Exit Codes
+- `0`: No findings at or above `--fail-on` threshold (default `error`).
+- `1`: One or more findings at or above `--fail-on` threshold.
+- `2`: Usage or runtime error.
