@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { sarifToGitHubAnnotations, serializeJUnit } from 'ci-report-kit';
 import { guardResultToJUnit, guardResultToSarif } from './scanner.js';
 import type { GuardBaseline } from './types.js';
+import { fixWorkspaceDirectory, formatGuardMarkdownReport } from './fixer.js';
 import { createBaselineFromResult, scanWorkspaceDirectory } from './workspace.js';
 
 const HELP = `agent-config-guard — Static security, hook-injection & OPSEC scanner for AI coding configs
@@ -13,11 +14,12 @@ const HELP = `agent-config-guard — Static security, hook-injection & OPSEC sca
 Usage:
   agent-config-guard scan [dir-or-file] [--format text|json|sarif|junit|github] [--fail-on error|warning|note] [--baseline .agent-guard-baseline.json] [--sarif-out <report.sarif>] [--no-opsec] [-o <out>]
   agent-config-guard baseline [dir-or-file] [--no-opsec] [-o .agent-guard-baseline.json]
+  agent-config-guard fix [dir-or-file] [--dry-run]
 `;
 
 const VALUE_FLAGS = new Set(['--format', '--fail-on', '--baseline', '--sarif-out', '-o', '--output']);
-const BOOL_FLAGS = new Set(['--no-opsec', '-h', '--help']);
-const VALID_FORMATS = new Set(['text', 'json', 'sarif', 'junit', 'github']);
+const BOOL_FLAGS = new Set(['--no-opsec', '--dry-run', '--github-summary', '-h', '--help']);
+const VALID_FORMATS = new Set(['text', 'json', 'sarif', 'junit', 'github', 'markdown']);
 const VALID_FAIL_ON = new Set(['error', 'warning', 'note']);
 
 function normalizeArgv(argv: readonly string[]): string[] {
@@ -42,13 +44,15 @@ export async function runCli(rawArgv: string[]): Promise<number> {
 
   try {
     const cmd = argv[0] && !argv[0].startsWith('-') ? argv[0] : 'scan';
-    if (cmd !== 'scan' && cmd !== 'baseline') {
+    if (cmd !== 'scan' && cmd !== 'baseline' && cmd !== 'fix') {
       throw new Error(`Unknown command "${cmd}". Run with --help for usage.`);
     }
     const args = argv[0] === cmd ? argv.slice(1) : argv;
 
     const flags = new Map<string, string>();
     let checkOpsec = true;
+    let dryRun = false;
+    let writeGhSummary = Boolean(process.env["GITHUB_STEP_SUMMARY"]);
     const positional: string[] = [];
 
     for (let i = 0; i < args.length; i++) {
@@ -64,6 +68,8 @@ export async function runCli(rawArgv: string[]): Promise<number> {
         flags.set(tok, val);
       } else if (BOOL_FLAGS.has(tok)) {
         if (tok === '--no-opsec') checkOpsec = false;
+        if (tok === '--dry-run') dryRun = true;
+        if (tok === '--github-summary') writeGhSummary = true;
       } else if (tok.startsWith('-')) {
         throw new Error(`Unknown flag "${tok}"`);
       } else {
@@ -73,6 +79,18 @@ export async function runCli(rawArgv: string[]): Promise<number> {
 
     const target = positional[0] ?? '.';
     const outPath = flags.get('-o') ?? flags.get('--output');
+
+    if (cmd === 'fix') {
+      const edits = await fixWorkspaceDirectory(target, { dryRun });
+      if (edits.length === 0) {
+        process.stdout.write('agent-config-guard fix: no auto-fixable MCP JSON issues found.\n');
+      } else {
+        for (const e of edits) {
+          process.stdout.write(`${dryRun ? '[DRY-RUN] ' : '[FIXED] '}${e.file}: ${e.changes.join('; ')}\n`);
+        }
+      }
+      return 0;
+    }
 
     if (cmd === 'baseline') {
       const res = await scanWorkspaceDirectory(target, { checkOpsec });
@@ -116,6 +134,8 @@ export async function runCli(rawArgv: string[]): Promise<number> {
       rendered = JSON.stringify(guardResultToSarif(res), null, 2) + '\n';
     } else if (format === 'junit') {
       rendered = serializeJUnit(guardResultToJUnit(res, failOn));
+    } else if (format === 'markdown') {
+      rendered = formatGuardMarkdownReport(res);
     } else if (format === 'github') {
       const lines = sarifToGitHubAnnotations(guardResultToSarif(res));
       rendered = lines.length > 0 ? lines.join('\n') + '\n' : '';
@@ -130,6 +150,9 @@ export async function runCli(rawArgv: string[]): Promise<number> {
       }
     }
 
+    if (writeGhSummary && process.env['GITHUB_STEP_SUMMARY']) {
+      await writeFile(process.env['GITHUB_STEP_SUMMARY'], formatGuardMarkdownReport(res), { encoding: 'utf8', flag: 'a' });
+    }
     if (outPath) {
       await mkdir(dirname(outPath), { recursive: true });
       await writeFile(outPath, rendered, 'utf8');
