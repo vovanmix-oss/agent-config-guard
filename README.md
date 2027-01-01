@@ -37,7 +37,7 @@ npx agent-config-guard baseline . -o .agent-guard-baseline.json
 ## GitHub Action (with GitHub Code Scanning SARIF Upload)
 
 ```yaml
-- uses: vovanmix-oss/agent-config-guard@v0.1.1
+- uses: vovanmix-oss/agent-config-guard@v1
   with:
     path: '.'
     fail-on: 'error'
@@ -47,6 +47,14 @@ npx agent-config-guard baseline . -o .agent-guard-baseline.json
   if: always()
   with:
     sarif_file: agent-guard.sarif
+```
+
+## Real-World Multi-Agent Workspace Verification (`npm run verify:real`)
+
+Run the 14-rule scanner, auto-remediator (`fixWorkspaceDirectory`), and OASIS SARIF 2.1.0 validator against a multi-agent workspace (`.mcp.json`, `.claude/settings.json`, `AGENTS.md`) in one command:
+
+```bash
+npm run build && npm run verify:real
 ```
 
 ## Ecosystem (`vovanmix-oss`)

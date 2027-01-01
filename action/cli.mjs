@@ -231,10 +231,7 @@ var SarifBuilder = class {
       tool: {
         driver: {
           name: this.opts.toolName,
-          ...this.opts.toolVersion ? {
-            version: this.opts.toolVersion,
-            .../^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(this.opts.toolVersion) ? { semanticVersion: this.opts.toolVersion } : {}
-          } : {},
+          ...this.opts.toolVersion ? { version: this.opts.toolVersion, semanticVersion: this.opts.toolVersion } : {},
           ...this.opts.informationUri ? { informationUri: this.opts.informationUri } : {},
           ...this.opts.organization ? { organization: this.opts.organization } : {},
           ...rules.length > 0 ? { rules } : {}
@@ -267,32 +264,19 @@ var SarifBuilder = class {
     };
   }
 };
-function resolveEffectiveResultLevel(res, run, rulesById) {
-  if (res.level !== void 0)
-    return res.level;
-  const indexedRule = res.ruleIndex !== void 0 ? run.tool.driver.rules?.[res.ruleIndex] : void 0;
-  const rule = indexedRule ?? (res.ruleId ? rulesById ? rulesById.get(res.ruleId) : run.tool.driver.rules?.find((r) => r.id === res.ruleId) : void 0);
-  return rule?.defaultConfiguration?.level ?? "warning";
-}
-function getResultMessageText(res) {
-  const msg = res.message;
-  return msg?.text ?? msg?.id ?? "";
-}
 function sarifToGitHubAnnotations(log) {
   const lines = [];
   for (const run of log.runs) {
     const toolName = run.tool.driver.name;
-    const rulesById = new Map((run.tool.driver.rules ?? []).map((r) => [r.id, r]));
     for (const res of run.results) {
       if (res.suppressions && res.suppressions.length > 0)
         continue;
-      const effectiveLevel = resolveEffectiveResultLevel(res, run, rulesById);
-      if (effectiveLevel === "none" || res.kind === "pass" || res.kind === "notApplicable")
+      if (res.level === "none" || res.kind === "pass" || res.kind === "notApplicable")
         continue;
-      const severity = effectiveLevel === "error" ? "error" : effectiveLevel === "note" ? "notice" : "warning";
+      const severity = res.level === "error" ? "error" : res.level === "note" ? "notice" : "warning";
       const loc = res.locations?.[0]?.physicalLocation;
       const params = [];
-      if (loc?.artifactLocation?.uri) {
+      if (loc?.artifactLocation.uri) {
         let decodedUri = loc.artifactLocation.uri;
         try {
           decodedUri = decodeURIComponent(decodedUri);
@@ -315,7 +299,7 @@ function sarifToGitHubAnnotations(log) {
       const effectiveRuleId = res.ruleId ?? (res.ruleIndex !== void 0 ? run.tool.driver.rules?.[res.ruleIndex]?.id : void 0) ?? "rule";
       params.push(`title=${escapeActionProperty(`${toolName} (${effectiveRuleId})`)}`);
       const paramBlock = params.length > 0 ? ` ${params.join(",")}` : "";
-      lines.push(`::${severity}${paramBlock}::${escapeActionData(getResultMessageText(res))}`);
+      lines.push(`::${severity}${paramBlock}::${escapeActionData(res.message.text)}`);
     }
   }
   return lines;
@@ -513,18 +497,17 @@ function sarifToJUnit(log, options) {
   const builder = new JUnitBuilder("SARIF Static Analysis");
   for (const run of log.runs) {
     const toolName = run.tool.driver.name;
-    const rulesById = new Map((run.tool.driver.rules ?? []).map((r) => [r.id, r]));
     const cases = [];
     const triggeredRules = /* @__PURE__ */ new Set();
     for (const res of run.results) {
       const effectiveRuleId = res.ruleId ?? (res.ruleIndex !== void 0 ? run.tool.driver.rules?.[res.ruleIndex]?.id : void 0) ?? "unknown-rule";
       triggeredRules.add(effectiveRuleId);
       const loc = res.locations?.[0]?.physicalLocation;
-      const uri = loc?.artifactLocation?.uri;
+      const uri = loc?.artifactLocation.uri;
       const line = loc?.region?.startLine;
       const col = loc?.region?.startColumn;
       const locLabel = uri ? `${uri}${line ? `:${line}` : ""}${col ? `:${col}` : ""}` : "global";
-      const level = resolveEffectiveResultLevel(res, run, rulesById);
+      const level = res.level ?? "warning";
       const isSuppressed = Boolean(res.suppressions && res.suppressions.length > 0);
       if (isSuppressed) {
         cases.push({
@@ -542,7 +525,7 @@ function sarifToJUnit(log, options) {
           `Rule: ${effectiveRuleId}`,
           `Severity: ${level}`,
           `Location: ${locLabel}`,
-          `Message: ${res.message?.text ?? res.message?.id ?? ""}`
+          `Message: ${res.message.text}`
         ];
         if (loc?.region?.snippet?.text) {
           detailsLines.push(`Snippet: ${loc.region.snippet.text}`);
@@ -554,7 +537,7 @@ function sarifToJUnit(log, options) {
           ...line !== void 0 ? { line } : {},
           failures: [
             {
-              message: res.message?.text ?? res.message?.id ?? "",
+              message: res.message.text,
               type: `${level}:${effectiveRuleId}`,
               details: detailsLines.join("\n")
             }
@@ -2450,7 +2433,7 @@ function isAllowedBmpVariationContext(content, idx) {
   } else {
     prevCp = prevChar;
   }
-  return new RegExp("\\p{Extended_Pictographic}", "u").test(String.fromCodePoint(prevCp));
+  return /\p{Extended_Pictographic}/u.test(String.fromCodePoint(prevCp));
 }
 function findFirstHiddenUnicodeCodePoint(text) {
   for (let i = 0; i < text.length; i++) {
