@@ -1,5 +1,6 @@
 import { isAbsolute, join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
+import { LOOPBACK_HOSTS } from './scanner.js';
 import { discoverAgentFiles } from './workspace.js';
 
 export interface ConfigFixEdit {
@@ -8,12 +9,10 @@ export interface ConfigFixEdit {
   updatedContent: string;
 }
 
-const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
-
 /**
  * Applies safe, deterministic security remediations to JSON MCP config files:
  * 1. Adds "-y" to bare non-interactive npx server args to prevent terminal hang / prompt hijack.
- * 2. Upgrades remote non-localhost http:// MCP transport URLs to https://.
+ * 2. Upgrades remote non-localhost http:// MCP transport URLs to https:// (case-insensitive).
  */
 export function fixMcpJsonContent(filePath: string, rawContent: string): ConfigFixEdit | null {
   const lower = filePath.toLowerCase();
@@ -28,7 +27,7 @@ export function fixMcpJsonContent(filePath: string, rawContent: string): ConfigF
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
 
   const root = parsed as Record<string, unknown>;
-  const containers = [root['mcpServers'], root['servers']].filter(
+  const containers = [root['mcpServers'], root['servers'], root['mcp']].filter(
     (c): c is Record<string, unknown> => Boolean(c && typeof c === 'object' && !Array.isArray(c)),
   );
   if (containers.length === 0) return null;
@@ -47,10 +46,10 @@ export function fixMcpJsonContent(filePath: string, rawContent: string): ConfigF
       }
       for (const urlKey of ['url', 'httpUrl', 'serverUrl']) {
         const val = srv[urlKey];
-        if (typeof val === 'string' && val.startsWith('http://')) {
+        if (typeof val === 'string' && /^http:\/\//i.test(val.trim())) {
           try {
-            const u = new URL(val);
-            if (!LOCAL_HOSTS.has(u.hostname)) {
+            const u = new URL(val.trim());
+            if (u.protocol === 'http:' && !LOOPBACK_HOSTS.has(u.hostname.toLowerCase())) {
               u.protocol = 'https:';
               srv[urlKey] = u.toString();
               changes.push(`Upgraded insecure remote MCP endpoint on "${name}" to HTTPS`);
@@ -92,7 +91,13 @@ export async function fixWorkspaceDirectory(
 export function formatGuardMarkdownReport(res: {
   passed: boolean;
   scannedFiles: readonly string[];
-  findings: ReadonlyArray<{ file: string; severity: string; ruleId: string; message: string; span: { startLine: number } }>;
+  findings: ReadonlyArray<{
+    file: string;
+    severity: string;
+    ruleId: string;
+    message: string;
+    span: { startLine: number };
+  }>;
 }): string {
   const lines = [
     '<!-- vovanmix-oss:agent-config-guard -->',
@@ -104,7 +109,9 @@ export function formatGuardMarkdownReport(res: {
   if (res.findings.length > 0) {
     lines.push('| Severity | Rule | Location | Finding |', '| :--- | :--- | :--- | :--- |');
     for (const f of res.findings.slice(0, 25)) {
-      lines.push(`| **${f.severity.toUpperCase()}** | \`${f.ruleId}\` | \`${f.file}:${f.span.startLine}\` | ${f.message.replace(/\|/g, '\\|')} |`);
+      lines.push(
+        `| **${f.severity.toUpperCase()}** | \`${f.ruleId}\` | \`${f.file}:${f.span.startLine}\` | ${f.message.replace(/\|/g, '\\|')} |`,
+      );
     }
     lines.push('', '> Run `npx agent-config-guard fix` locally to auto-remediate safe MCP transport & `npx -y` issues.');
   }

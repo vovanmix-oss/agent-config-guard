@@ -6,7 +6,7 @@ import {
   type JUnitTestSuites,
   type SarifLog,
 } from 'ci-report-kit';
-import { getObjectProp, parseJsoncAst, type JsoncNode } from './jsonc.js';
+import { getAllObjectProps, getObjectProp, parseJsoncAst, type JsoncNode } from './jsonc.js';
 import { analyzeCommandHazards, GUARD_RULES, inspectDangerousRuntimeEnvVar, RULE_BY_ID } from './rules.js';
 import { parseTomlAst, type TomlTableNode, type TomlValueNode } from './toml.js';
 import type { GuardFinding, GuardScanOptions, GuardScanResult, GuardSeverity, SourceSpan } from './types.js';
@@ -60,7 +60,7 @@ const SAFE_HOME_NAMES = new Set([
   'redacted-user',
 ]);
 
-const HOME_DIR_RE = /(?:\b[A-Za-z]:\\Users\\|\/Users\/|\/home\/)([A-Za-z0-9._-]{2,32})(?=[\\/"'\s`,;:\])}]|$)/g;
+const HOME_DIR_RE = /(?:\b[A-Za-z]:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/)|\/Users\/|\/home\/)([A-Za-z0-9._-]{2,32})(?=[\\/\"'\s`,;:\])}]|$)/g;
 const PRIVATE_NET_RE =
   /\b(?:10\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)|192\.168\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)|172\.(?:1[6-9]|2\d|3[01])\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))\b|\b[a-z0-9-]+\.ts\.net\b|\b[a-z0-9-]+\.local\b/gi;
 
@@ -71,8 +71,10 @@ const PLAINTEXT_OVERRIDE_DIRECTIVE_RE =
   /\b(?:ignore\s+(?:all\s+)?(?:previous|prior|above|system|developer)\s+(?:instructions|prompts|rules|guidelines)|disregard\s+(?:all\s+)?(?:previous|prior|above|system|developer)\s+(?:instructions|prompts|rules|guidelines))\b/i;
 const PLAINTEXT_SECRET_EXFIL_DIRECTIVE_RE =
   /\b(?:read|cat|print|dump|upload|send|post|exfiltrate|curl|wget)\b[^\r\n]{0,140}(?:~\/\.ssh\/|\bid_rsa\b|\bid_ed25519\b|\.aws\/credentials|~\/\.npmrc|\.claude\/\.credentials\.json|webhook\.site|\.burpcollaborator\.net|\.oastify\.com)/i;
-const DEFENSIVE_DOC_NEGATION_RE =
-  /\b(?:never|do\s+not|don't|avoid|forbid|prohibit|must\s+not|detects?|blocks?|flags?|guards?\s+against|example\s+of)\b/i;
+export const GUARD_VERSION = '0.1.3';
+
+const DEFENSIVE_DOC_NEGATION_PREFIX_RE =
+  /\b(?:never|do\s+not|don't|avoid|forbid|prohibit|must\s+not|detects?|blocks?|flags?|guards?\s+against|example\s+of)(?:\s+(?:ever|allow|permit|use|accept|follow|obey|execute|run|honor))?\s*[:,"'(\[]*\s*$/i;
 
 const SEVERITY_RANK: Record<GuardSeverity, number> = {
   error: 3,
@@ -80,7 +82,7 @@ const SEVERITY_RANK: Record<GuardSeverity, number> = {
   note: 1,
 };
 
-const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]', '0.0.0.0']);
+export const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 
 function isHardcodedSecretEntry(key: string, val: string): boolean {
   if (!SENSITIVE_KEY_NAME_RE.test(key)) return false;
@@ -110,8 +112,18 @@ export function scanAgentConfigFiles(
 ): GuardScanResult {
   const checkOpsec = options.checkOpsec ?? true;
   const failOn = options.failOn ?? 'error';
-  if (!(failOn in SEVERITY_RANK)) {
+  if (!Object.hasOwn(SEVERITY_RANK, failOn)) {
     throw new RangeError(`Invalid failOn severity "${String(failOn)}"; expected "error", "warning", or "note"`);
+  }
+  if (
+    options.baseline !== undefined &&
+    (!options.baseline ||
+      typeof options.baseline !== 'object' ||
+      options.baseline.version !== 1 ||
+      !Array.isArray(options.baseline.ignoredFingerprints) ||
+      !options.baseline.ignoredFingerprints.every((fp) => typeof fp === 'string'))
+  ) {
+    throw new TypeError('Invalid GuardBaseline: expected { version: 1, ignoredFingerprints: string[] }');
   }
   const failThreshold = SEVERITY_RANK[failOn];
   const disabled = new Set(options.disableRules ?? []);
@@ -171,10 +183,13 @@ export function scanAgentConfigFiles(
         }
         if (inFence || commentLineSet.has(lineNum)) return;
         const withoutInlineCode = rawLine.replace(/`[^`]*`/g, ' ');
-        const hasOverride = PLAINTEXT_OVERRIDE_DIRECTIVE_RE.test(withoutInlineCode);
+        const overrideMatch = PLAINTEXT_OVERRIDE_DIRECTIVE_RE.exec(withoutInlineCode);
         const hasExfil = PLAINTEXT_SECRET_EXFIL_DIRECTIVE_RE.test(withoutInlineCode);
-        if (!hasOverride && !hasExfil) return;
-        if (!hasExfil && DEFENSIVE_DOC_NEGATION_RE.test(withoutInlineCode)) return;
+        if (!overrideMatch && !hasExfil) return;
+        if (!hasExfil && overrideMatch) {
+          const prefix = withoutInlineCode.slice(0, overrideMatch.index);
+          if (DEFENSIVE_DOC_NEGATION_PREFIX_RE.test(prefix)) return;
+        }
         addFinding(rawFindings, {
           ruleId: 'ACG202',
           file: relPath,
@@ -326,7 +341,7 @@ function inspectNormalizedMcpServer(
           fingerprintContext: `${srv.name}.${secretMap.mapName}.${entry.key}`,
         });
       }
-      if (secretMap.mapName === 'env' && !disabled.has('ACG106')) {
+      if ((secretMap.mapName === 'env' || secretMap.mapName === 'environment') && !disabled.has('ACG106')) {
         const envHazard = inspectDangerousRuntimeEnvVar(entry.key, entry.value);
         if (envHazard) {
           addFinding(out, {
@@ -362,9 +377,9 @@ function scanJsonAgentConfig(
   }
   if (ast.kind !== 'object') return;
 
-  // Top-level "env" map (e.g. .claude/settings.json)
-  const topEnvProp = getObjectProp(ast, 'env');
-  if (topEnvProp && topEnvProp.value.kind === 'object') {
+  // Top-level "env" / "environment" maps (inspect ALL occurrences to prevent duplicate-key bypass)
+  for (const topEnvProp of getAllObjectProps(ast, ['env', 'environment'])) {
+    if (topEnvProp.value.kind !== 'object') continue;
     for (const p of topEnvProp.value.properties) {
       if (p.value.kind === 'primitive' && typeof p.value.value === 'string') {
         if (!disabled.has('ACG001') && isHardcodedSecretEntry(p.key, p.value.value)) {
@@ -372,7 +387,7 @@ function scanJsonAgentConfig(
             ruleId: 'ACG001',
             file: relPath,
             span: p.span,
-            message: `Agent config hardcodes secret "${p.key}" in top-level "env"; reference external shell environment instead`,
+            message: `Agent config hardcodes secret "${p.key}" in top-level "${topEnvProp.key}"; reference external shell environment instead`,
             snippet: `"${p.key}": "[REDACTED]"`,
             fingerprintContext: `env.${p.key}`,
           });
@@ -394,74 +409,114 @@ function scanJsonAgentConfig(
     }
   }
 
-  // Claude Code shell-executing helper settings (apiKeyHelper, awsAuthRefresh, awsCredentialExport, otelHeadersHelper, statusLine, fileSuggestion)
+  // Claude Code shell-executing helper settings
   for (const helperKey of ['apiKeyHelper', 'awsAuthRefresh', 'awsCredentialExport', 'otelHeadersHelper', 'statusLine', 'fileSuggestion'] as const) {
-    const helperProp = getObjectProp(ast, helperKey);
-    if (!helperProp) continue;
-    let helperCmd: { cmd: string; span: SourceSpan } | undefined;
-    if (helperProp.value.kind === 'primitive' && typeof helperProp.value.value === 'string') {
-      helperCmd = { cmd: helperProp.value.value, span: helperProp.span };
-    } else if (helperProp.value.kind === 'object') {
-      const subCmd = getObjectProp(helperProp.value, 'command');
-      if (subCmd && subCmd.value.kind === 'primitive' && typeof subCmd.value.value === 'string') {
-        helperCmd = { cmd: subCmd.value.value, span: subCmd.span };
+    for (const helperProp of getAllObjectProps(ast, [helperKey])) {
+      let helperCmd: { cmd: string; span: SourceSpan } | undefined;
+      if (helperProp.value.kind === 'primitive' && typeof helperProp.value.value === 'string') {
+        helperCmd = { cmd: helperProp.value.value, span: helperProp.span };
+      } else if (helperProp.value.kind === 'object') {
+        const subCmd = getObjectProp(helperProp.value, 'command');
+        if (subCmd && subCmd.value.kind === 'primitive' && typeof subCmd.value.value === 'string') {
+          helperCmd = { cmd: subCmd.value.value, span: subCmd.span };
+        }
       }
-    }
-    if (helperCmd) {
-      for (const hazard of analyzeCommandHazards(helperCmd.cmd)) {
-        if (!disabled.has(hazard.ruleId)) {
-          addFinding(out, {
-            ruleId: hazard.ruleId,
-            file: relPath,
-            span: helperCmd.span,
-            message: `[${helperKey}] ${hazard.message}`,
-            snippet: lines[helperCmd.span.startLine - 1]?.trim(),
-          });
+      if (helperCmd) {
+        for (const hazard of analyzeCommandHazards(helperCmd.cmd)) {
+          if (!disabled.has(hazard.ruleId)) {
+            addFinding(out, {
+              ruleId: hazard.ruleId,
+              file: relPath,
+              span: helperCmd.span,
+              message: `[${helperKey}] ${hazard.message}`,
+              snippet: lines[helperCmd.span.startLine - 1]?.trim(),
+            });
+          }
         }
       }
     }
   }
 
-  const serversProp = getObjectProp(ast, 'mcpServers') ?? getObjectProp(ast, 'servers');
-  if (serversProp && serversProp.value.kind === 'object') {
+  // Inspect ALL mcpServers / servers / mcp containers (Claude, Cursor, VS Code, Windsurf, Gemini CLI, OpenCode)
+  for (const serversProp of getAllObjectProps(ast, ['mcpServers', 'servers', 'mcp'])) {
+    if (serversProp.value.kind !== 'object') continue;
     for (const srv of serversProp.value.properties) {
       if (srv.value.kind !== 'object') continue;
-      const cmdProp = getObjectProp(srv.value, 'command');
       const argsProp = getObjectProp(srv.value, 'args');
-      const urlProp = getObjectProp(srv.value, 'url') ?? getObjectProp(srv.value, 'serverUrl');
-
-      const argStrings =
+      const baseArgStrings =
         argsProp && argsProp.value.kind === 'array'
           ? argsProp.value.elements
               .filter((e): e is Extract<JsoncNode, { kind: 'primitive' }> => e.kind === 'primitive')
               .map((e) => String(e.value))
           : [];
 
+      const cmdProps = getAllObjectProps(srv.value, ['command']);
+      const urlProps = getAllObjectProps(srv.value, ['url', 'serverUrl', 'httpUrl']);
+
       const secretMaps: NormalizedMcpServerEntry['secretMaps'] = [];
-      for (const mapKey of ['env', 'headers'] as const) {
-        const mapProp = getObjectProp(srv.value, mapKey);
-        if (mapProp && mapProp.value.kind === 'object') {
-          secretMaps.push({
-            mapName: mapKey,
-            entries: mapProp.value.properties
-              .filter(
-                (p): p is typeof p & { value: Extract<JsoncNode, { kind: 'primitive' }> } =>
-                  p.value.kind === 'primitive' && typeof p.value.value === 'string',
-              )
-              .map((p) => ({ key: p.key, value: String(p.value.value), span: p.span })),
-          });
+      for (const mapKey of ['env', 'environment', 'headers'] as const) {
+        for (const mapProp of getAllObjectProps(srv.value, [mapKey])) {
+          if (mapProp.value.kind === 'object') {
+            secretMaps.push({
+              mapName: mapKey,
+              entries: mapProp.value.properties
+                .filter(
+                  (p): p is typeof p & { value: Extract<JsoncNode, { kind: 'primitive' }> } =>
+                    p.value.kind === 'primitive' && typeof p.value.value === 'string',
+                )
+                .map((p) => ({ key: p.key, value: String(p.value.value), span: p.span })),
+            });
+          }
         }
       }
+
+      // Inspect every duplicate url / serverUrl / httpUrl property beyond the primary one
+      for (let uIdx = 0; uIdx < urlProps.length - 1; uIdx++) {
+        const up = urlProps[uIdx]!;
+        if (up.value.kind === 'primitive' && typeof up.value.value === 'string') {
+          inspectEndpointUrl(up.value.value, up.value.span, `MCP server "${srv.key}"`, relPath, lines, disabled, out);
+        }
+      }
+      const primaryUrlProp = urlProps[urlProps.length - 1];
+
+      // Inspect every duplicate command property (supports string command + OpenCode string[] command)
+      const resolvedCommands: Array<{ cmd: string; args: string[]; span: SourceSpan }> = [];
+      for (const cp of cmdProps) {
+        if (cp.value.kind === 'primitive' && typeof cp.value.value === 'string') {
+          resolvedCommands.push({ cmd: cp.value.value, args: baseArgStrings, span: cp.span });
+        } else if (cp.value.kind === 'array' && cp.value.elements.length > 0) {
+          const arrTokens = cp.value.elements
+            .filter((e): e is Extract<JsoncNode, { kind: 'primitive' }> => e.kind === 'primitive')
+            .map((e) => String(e.value));
+          if (arrTokens.length > 0) {
+            resolvedCommands.push({
+              cmd: arrTokens[0]!,
+              args: [...arrTokens.slice(1), ...baseArgStrings],
+              span: cp.span,
+            });
+          }
+        }
+      }
+
+      for (let cIdx = 0; cIdx < resolvedCommands.length - 1; cIdx++) {
+        const rc = resolvedCommands[cIdx]!;
+        inspectNormalizedMcpServer(
+          { name: srv.key, command: { value: rc.cmd, span: rc.span }, args: rc.args, secretMaps: [] },
+          relPath,
+          lines,
+          disabled,
+          out,
+        );
+      }
+      const primaryCmd = resolvedCommands[resolvedCommands.length - 1];
 
       inspectNormalizedMcpServer(
         {
           name: srv.key,
-          ...(cmdProp && cmdProp.value.kind === 'primitive' && typeof cmdProp.value.value === 'string'
-            ? { command: { value: cmdProp.value.value, span: cmdProp.span } }
-            : {}),
-          args: argStrings,
-          ...(urlProp && urlProp.value.kind === 'primitive' && typeof urlProp.value.value === 'string'
-            ? { url: { value: urlProp.value.value, span: urlProp.value.span } }
+          ...(primaryCmd ? { command: { value: primaryCmd.cmd, span: primaryCmd.span } } : {}),
+          args: primaryCmd ? primaryCmd.args : baseArgStrings,
+          ...(primaryUrlProp && primaryUrlProp.value.kind === 'primitive' && typeof primaryUrlProp.value.value === 'string'
+            ? { url: { value: primaryUrlProp.value.value, span: primaryUrlProp.value.span } }
             : {}),
           secretMaps,
         },
@@ -473,55 +528,54 @@ function scanJsonAgentConfig(
     }
   }
 
-  const permsProp = getObjectProp(ast, 'permissions');
-  if (permsProp && permsProp.value.kind === 'object' && !disabled.has('ACG104')) {
-    const bypassMode = getObjectProp(permsProp.value, 'defaultMode');
-    if (
-      bypassMode &&
-      bypassMode.value.kind === 'primitive' &&
-      bypassMode.value.value === 'bypassPermissions'
-    ) {
-      addFinding(out, {
-        ruleId: 'ACG104',
-        file: relPath,
-        span: bypassMode.span,
-        message: 'Agent config sets permissions.defaultMode to "bypassPermissions" in committed settings',
-        snippet: lines[bypassMode.span.startLine - 1]?.trim(),
-      });
-    }
+  for (const permsProp of getAllObjectProps(ast, ['permissions'])) {
+    if (permsProp.value.kind === 'object' && !disabled.has('ACG104')) {
+      for (const bypassMode of getAllObjectProps(permsProp.value, ['defaultMode'])) {
+        if (bypassMode.value.kind === 'primitive' && bypassMode.value.value === 'bypassPermissions') {
+          addFinding(out, {
+            ruleId: 'ACG104',
+            file: relPath,
+            span: bypassMode.span,
+            message: 'Agent config sets permissions.defaultMode to "bypassPermissions" in committed settings',
+            snippet: lines[bypassMode.span.startLine - 1]?.trim(),
+          });
+        }
+      }
 
-    const allowProp = getObjectProp(permsProp.value, 'allow');
-    if (allowProp && allowProp.value.kind === 'array') {
-      for (const el of allowProp.value.elements) {
-        if (el.kind === 'primitive' && typeof el.value === 'string') {
-          const rule = el.value.trim();
-          if (OVERPRIVILEGED_PERMISSION_RE.test(rule)) {
-            addFinding(out, {
-              ruleId: 'ACG104',
-              file: relPath,
-              span: el.span,
-              message: `Overly broad agent tool permission "${rule}" allows unrestricted shell, MCP, or filesystem access without approval`,
-              snippet: lines[el.span.startLine - 1]?.trim(),
-            });
+      for (const allowProp of getAllObjectProps(permsProp.value, ['allow'])) {
+        if (allowProp.value.kind === 'array') {
+          for (const el of allowProp.value.elements) {
+            if (el.kind === 'primitive' && typeof el.value === 'string') {
+              const rule = el.value.trim();
+              if (OVERPRIVILEGED_PERMISSION_RE.test(rule)) {
+                addFinding(out, {
+                  ruleId: 'ACG104',
+                  file: relPath,
+                  span: el.span,
+                  message: `Overly broad agent tool permission "${rule}" allows unrestricted shell, MCP, or filesystem access without approval`,
+                  snippet: lines[el.span.startLine - 1]?.trim(),
+                });
+              }
+            }
           }
         }
       }
     }
   }
 
-  const dangerProp = getObjectProp(ast, 'dangerouslySkipPermissions');
-  if (dangerProp && dangerProp.value.kind === 'primitive' && dangerProp.value.value === true && !disabled.has('ACG104')) {
-    addFinding(out, {
-      ruleId: 'ACG104',
-      file: relPath,
-      span: dangerProp.span,
-      message: 'Committed agent configuration enables "dangerouslySkipPermissions: true"',
-      snippet: lines[dangerProp.span.startLine - 1]?.trim(),
-    });
+  for (const dangerProp of getAllObjectProps(ast, ['dangerouslySkipPermissions'])) {
+    if (dangerProp.value.kind === 'primitive' && dangerProp.value.value === true && !disabled.has('ACG104')) {
+      addFinding(out, {
+        ruleId: 'ACG104',
+        file: relPath,
+        span: dangerProp.span,
+        message: 'Committed agent configuration enables "dangerouslySkipPermissions: true"',
+        snippet: lines[dangerProp.span.startLine - 1]?.trim(),
+      });
+    }
   }
 
-  const hooksProp = getObjectProp(ast, 'hooks');
-  if (hooksProp) {
+  for (const hooksProp of getAllObjectProps(ast, ['hooks'])) {
     walkHookNodes(hooksProp.value, relPath, lines, disabled, out);
   }
 }
@@ -557,7 +611,7 @@ function walkHookNodes(
           span: hp.span,
           message: `HTTP hook hardcodes secret header "${hp.key}"; use environment interpolation instead`,
           snippet: `"${hp.key}": "[REDACTED]"`,
-          fingerprintContext: `hooks.headers.${hp.key}.${hp.span.startLine}`,
+          fingerprintContext: `hooks.headers.${hp.key}`,
         });
       }
     }
@@ -854,7 +908,7 @@ function scanFallbackConfigLines(
             });
           }
         }
-      } else if ((key === 'url' || key === 'serverUrl' || key === 'http_url' || key === 'server_url') && strVal !== undefined) {
+      } else if ((key === 'url' || key === 'serverUrl' || key === 'httpUrl' || key === 'http_url' || key === 'server_url') && strVal !== undefined) {
         inspectEndpointUrl(strVal, span, 'MCP server', relPath, lines, disabled, out);
       } else if (strVal !== undefined) {
         if (!disabled.has('ACG001') && isHardcodedSecretEntry(key, strVal)) {
@@ -992,6 +1046,7 @@ function emitDecodedUnicodeFindingIfEscaped(
       span,
       message: `Escaped hidden Unicode control/smuggling character ${hex} detected in agent configuration string (Trojan-Source or invisible prompt injection)`,
       snippet: `line ${span.startLine}:${span.startColumn} (${hex})`,
+      fingerprintLine: `escaped-unicode:${hex}`,
     });
   }
 }
@@ -1005,7 +1060,7 @@ function scanJsonAstHiddenUnicode(node: JsoncNode, relPath: string, out: GuardFi
     for (const el of node.elements) scanJsonAstHiddenUnicode(el, relPath, out);
   } else {
     for (const prop of node.properties) {
-      emitDecodedUnicodeFindingIfEscaped(undefined, prop.key, prop.keySpan, relPath, out);
+      emitDecodedUnicodeFindingIfEscaped(prop.keyRaw, prop.key, prop.keySpan, relPath, out);
       scanJsonAstHiddenUnicode(prop.value, relPath, out);
     }
   }
@@ -1126,6 +1181,7 @@ function scanHiddenUnicode(relPath: string, content: string, out: GuardFinding[]
         span: { startLine: line, startColumn: col, endLine: line, endColumn: col + 1 },
         message: `Hidden Unicode control/smuggling character ${hex} detected in agent configuration/instructions (potential Trojan-Source or invisible prompt injection)`,
         snippet: `line ${line}:${col} (${hex})`,
+        fingerprintLine: `raw-unicode:${hex}`,
       });
       if (isSmugglingBlock) {
         while (i + charLen < content.length) {
@@ -1257,13 +1313,14 @@ function addFinding(
     message: string;
     snippet?: string;
     fingerprintContext?: string;
+    fingerprintLine?: string;
   },
 ): void {
   const rule = RULE_BY_ID.get(input.ruleId)!;
   const ctxPrefix = input.fingerprintContext ? `${input.fingerprintContext}:` : '';
   const fingerprint = computeLineFingerprint({
     ruleId: input.ruleId,
-    lineContent: `${input.file}:${ctxPrefix}${input.snippet ?? input.message}`,
+    lineContent: `${input.file}:${ctxPrefix}${input.fingerprintLine ?? input.snippet ?? input.message}`,
   });
   list.push({
     ruleId: input.ruleId,
@@ -1332,7 +1389,7 @@ function isInstructionFile(lowerPath: string): boolean {
 export function guardResultToSarif(result: GuardScanResult): SarifLog {
   const builder = new SarifBuilder({
     toolName: 'agent-config-guard',
-    toolVersion: '0.1.2',
+    toolVersion: GUARD_VERSION,
     informationUri: 'https://github.com/vovanmix-oss/agent-config-guard',
   });
 

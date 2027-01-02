@@ -1,15 +1,18 @@
 {
   "name": "agent-config-guard",
   "version": "0.1.3",
-  "description": "Static security, hook-injection, Trojan-Unicode, and OPSEC scanner for .claude/, .codex/, .cursor/, CLAUDE.md, AGENTS.md, and .mcp.json with SARIF 2.1.0 Code Scanning output.",
+  "description": "Static security, hook-injection, Trojan-Unicode, and OPSEC scanner for .claude/, .codex/, .cursor/, .windsurf/, .gemini/, opencode.json, CLAUDE.md, AGENTS.md, and .mcp.json with SARIF 2.1.0 Code Scanning output.",
   "license": "MIT",
   "author": "vovanmix",
   "type": "module",
-  "main": "./dist/index.js",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs",
       "default": "./dist/index.js"
     }
   },
@@ -29,12 +32,14 @@
   },
   "sideEffects": false,
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && esbuild src/index.ts --bundle --platform=node --target=node20 --format=cjs --packages=external --outfile=dist/index.cjs && esbuild src/cli.ts --bundle --platform=node --target=node20 --format=esm --outfile=action/cli.mjs",
     "prepare": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
     "test:watch": "vitest",
-    "verify:real": "node scripts/verify-real-corpus.mjs"
+    "verify:real": "node scripts/verify-real-corpus.mjs",
+    "verify:wild": "node scripts/verify-wild-corpus.mjs"
   },
   "repository": {
     "type": "git",
@@ -49,6 +54,9 @@
     "claude-code",
     "codex",
     "cursor",
+    "windsurf",
+    "gemini-cli",
+    "opencode",
     "agents-md",
     "static-analysis",
     "security-scanner",
@@ -61,6 +69,11 @@
   },
   "devDependencies": {
     "@types/node": "^22.13.10",
+    "@vitest/coverage-v8": "^3.0.8",
+    "esbuild": "^0.25.1",
+    "fast-check": "^3.23.2",
+    "jsonc-parser": "^3.3.1",
+    "smol-toml": "^1.3.1",
     "typescript": "^5.8.2",
     "vitest": "^3.0.8"
   }

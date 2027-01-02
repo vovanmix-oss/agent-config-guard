@@ -1,16 +1,23 @@
 # agent-config-guard
 
-Static security, hook-injection, MCP supply-chain, and OPSEC scanner for AI coding agent configs (`CLAUDE.md`, `.cursorrules`, `.mcp.json`, `.claude/settings.json`, `AGENTS.md`, `SKILL.md`).
+Static security, hook-injection, Trojan-Unicode, MCP supply-chain, and OPSEC scanner for AI coding agent configs (`.claude/`, `.codex/`, `.cursor/`, `.windsurf/`, `.gemini/`, `.cline/`, `.vscode/mcp.json`, `opencode.json`, `.mcp.json`, `claude_desktop_config.json`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `SKILL.md`, `.cursorrules`, `.clinerules`, `.windsurfrules`).
 
 ## Install
 `npm install -D agent-config-guard` (or `npx agent-config-guard scan .`)
 
+## Programmatic API (`agent-config-guard`, ESM + CommonJS)
+- `scanWorkspaceDirectory(dirOrFile, options?)`, `scanAgentConfigFiles(files, options?, workspaceRoot?)`
+- `guardResultToSarif(result)`, `guardResultToJUnit(result, failOn?)`, `formatGuardMarkdownReport(result)`
+- `fixWorkspaceDirectory(dirOrFile, options?)`, `fixMcpJsonContent(path, content)`
+- `createBaselineFromResult(result)`, `validateGuardBaseline(input)`
+- `parseJsoncAst(source)`, `parseTomlAst(source, options?)`, `analyzeCommandHazards(command, args?)`
+
 ## CLI
-- `agent-config-guard scan [dir-or-file] [--format text|json|sarif|junit|github|markdown] [--fail-on error|warning|note] [--baseline <file>] [--sarif-out <file>] [--no-opsec] [-o <out>]`
-- `agent-config-guard baseline [dir-or-file] [--no-opsec] [-o .agent-guard-baseline.json]`
-- `agent-config-guard fix [dir-or-file] [--dry-run]`
+- `agent-config-guard scan [dir-or-file] [--format text|json|sarif|junit|github|markdown] [--json] [--fail-on error|warning|note] [--baseline <file>] [--sarif-out <file>] [--no-opsec] [--github-summary] [-o <out>]`
+- `agent-config-guard baseline [dir-or-file] [--no-opsec] [--json] [-o .agent-guard-baseline.json]`
+- `agent-config-guard fix [dir-or-file] [--dry-run] [--json]`
 
 ## Exit Codes
 - `0`: No findings at or above `--fail-on` threshold (default `error`).
 - `1`: One or more findings at or above `--fail-on` threshold.
-- `2`: Usage or runtime error.
+- `2`: Usage, IO, or baseline schema error.

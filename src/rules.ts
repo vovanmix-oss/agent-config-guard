@@ -312,7 +312,7 @@ function extractInlineRuntimeScriptsFromArgv(unwrapped: readonly string[]): Arra
     }
     return [];
   }
-  const evalFlags = SCRIPT_RUNTIME_EVAL_FLAGS[bin];
+  const evalFlags = Object.hasOwn(SCRIPT_RUNTIME_EVAL_FLAGS, bin) ? SCRIPT_RUNTIME_EVAL_FLAGS[bin] : undefined;
   if (!evalFlags) return [];
   for (let i = 1; i < unwrapped.length - 1; i++) {
     const flag = unwrapped[i]!;

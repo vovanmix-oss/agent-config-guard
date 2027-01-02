@@ -366,8 +366,8 @@ env_http_headers = { "X-Auth-Token" = "DOCS_HEADER_TOKEN_ENV" }
   });
 
   it('enforces single-file 2 MB size cap, rejects invalid CLI flags, and runs CLI with --sarif-out via a node_modules/.bin symlink', async () => {
-    expect(await runCli(['scan', '.', '--unknown-flag'])).toBe(1);
-    expect(await runCli(['scan', '.', '--fail-on=bogus'])).toBe(1);
+    expect(await runCli(['scan', '.', '--unknown-flag'])).toBe(2);
+    expect(await runCli(['scan', '.', '--fail-on=bogus'])).toBe(2);
 
     const dir = await mkdtemp(join(tmpdir(), 'acg-cli-'));
     try {

@@ -570,34 +570,46 @@ function sarifToJUnit(log, options) {
   return builder.build();
 }
 
+// src/fixer.ts
+import { isAbsolute, join as join2 } from "node:path";
+import { writeFile } from "node:fs/promises";
+
 // src/jsonc.ts
+var MAX_JSONC_DEPTH = 128;
+var STRICT_JSON_NUMBER_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 function parseJsoncAst(source) {
   const tokens = tokenizeJsonc(source);
   let idx = 0;
   const peek = () => tokens[idx];
   const consume = () => {
     const tok = tokens[idx++];
-    if (!tok) throw new Error("Unexpected end of JSONC input");
+    if (!tok) throw new SyntaxError("Unexpected end of JSONC input");
     return tok;
   };
-  const parseValue = () => {
+  const parseValue = (depth) => {
+    if (depth > MAX_JSONC_DEPTH) {
+      throw new RangeError(`JSONC nesting exceeds maximum depth (${MAX_JSONC_DEPTH})`);
+    }
     const tok = peek();
-    if (!tok) throw new Error("Unexpected end of JSONC input");
+    if (!tok) throw new SyntaxError("Unexpected end of JSONC input");
     if (tok.type === "lbrace") {
       const start = consume();
       const properties = [];
       while (peek() && peek().type !== "rbrace") {
         const keyTok = consume();
         if (keyTok.type !== "string" || typeof keyTok.value !== "string") {
-          throw new Error(`Expected string property key at line ${keyTok.span.startLine}:${keyTok.span.startColumn}`);
+          throw new SyntaxError(
+            `Expected string property key at line ${keyTok.span.startLine}:${keyTok.span.startColumn}`
+          );
         }
         const colon = consume();
         if (colon.type !== "colon") {
-          throw new Error(`Expected ':' after property "${keyTok.value}" at line ${colon.span.startLine}`);
+          throw new SyntaxError(`Expected ':' after property "${keyTok.value}" at line ${colon.span.startLine}`);
         }
-        const valNode = parseValue();
+        const valNode = parseValue(depth + 1);
         properties.push({
           key: keyTok.value,
+          keyRaw: keyTok.raw,
           keySpan: keyTok.span,
           value: valNode,
           span: mergeSpans(keyTok.span, valNode.span)
@@ -610,7 +622,7 @@ function parseJsoncAst(source) {
       }
       const end = consume();
       if (end.type !== "rbrace") {
-        throw new Error(`Expected '}' at line ${end.span.startLine}`);
+        throw new SyntaxError(`Expected '}' at line ${end.span.startLine}`);
       }
       return {
         kind: "object",
@@ -622,7 +634,7 @@ function parseJsoncAst(source) {
       const start = consume();
       const elements = [];
       while (peek() && peek().type !== "rbracket") {
-        elements.push(parseValue());
+        elements.push(parseValue(depth + 1));
         if (peek()?.type === "comma") {
           consume();
         } else {
@@ -631,7 +643,7 @@ function parseJsoncAst(source) {
       }
       const end = consume();
       if (end.type !== "rbracket") {
-        throw new Error(`Expected ']' at line ${end.span.startLine}`);
+        throw new SyntaxError(`Expected ']' at line ${end.span.startLine}`);
       }
       return {
         kind: "array",
@@ -648,18 +660,27 @@ function parseJsoncAst(source) {
         raw: prim.raw
       };
     }
-    throw new Error(`Unexpected token "${tok.raw}" at line ${tok.span.startLine}:${tok.span.startColumn}`);
+    throw new SyntaxError(`Unexpected token "${tok.raw}" at line ${tok.span.startLine}:${tok.span.startColumn}`);
   };
-  const root = parseValue();
+  const root = parseValue(0);
   if (idx < tokens.length) {
     const extra = tokens[idx];
-    throw new Error(`Unexpected trailing token "${extra.raw}" at line ${extra.span.startLine}`);
+    throw new SyntaxError(`Unexpected trailing token "${extra.raw}" at line ${extra.span.startLine}`);
   }
   return root;
 }
 function getObjectProp(node, key) {
   if (!node || node.kind !== "object") return void 0;
-  return node.properties.find((p) => p.key === key);
+  for (let i = node.properties.length - 1; i >= 0; i--) {
+    const prop = node.properties[i];
+    if (prop.key === key) return prop;
+  }
+  return void 0;
+}
+function getAllObjectProps(node, keys) {
+  if (!node || node.kind !== "object") return [];
+  const keySet = new Set(keys);
+  return node.properties.filter((p) => keySet.has(p.key));
 }
 function mergeSpans(a, b) {
   return {
@@ -706,7 +727,7 @@ function tokenizeJsonc(src) {
       while (i < len && !(src[i] === "*" && src[i + 1] === "/")) {
         advance();
       }
-      if (i >= len) throw new Error(`Unterminated block comment starting at line ${startL}`);
+      if (i >= len) throw new SyntaxError(`Unterminated block comment starting at line ${startL}`);
       advance(2);
       continue;
     }
@@ -735,9 +756,13 @@ function tokenizeJsonc(src) {
       advance();
       let strVal = "";
       while (i < len && src[i] !== '"') {
+        const code = src.charCodeAt(i);
+        if (code < 32) {
+          throw new SyntaxError(`Unescaped control character (0x${code.toString(16)}) in JSON string at line ${line}:${col}`);
+        }
         if (src[i] === "\\") {
           advance();
-          if (i >= len) throw new Error(`Unterminated string escape at line ${startLine}`);
+          if (i >= len) throw new SyntaxError(`Unterminated string escape at line ${startLine}`);
           const esc = src[i];
           switch (esc) {
             case '"':
@@ -775,23 +800,21 @@ function tokenizeJsonc(src) {
             case "u": {
               const hex = src.slice(i + 1, i + 5);
               if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
-                throw new Error(`Invalid unicode escape \\u${hex} at line ${line}`);
+                throw new SyntaxError(`Invalid unicode escape \\u${hex} at line ${line}`);
               }
               strVal += String.fromCharCode(Number.parseInt(hex, 16));
               advance(5);
               break;
             }
             default:
-              strVal += esc;
-              advance();
-              break;
+              throw new SyntaxError(`Invalid JSON escape sequence "\\${esc}" at line ${line}:${col}`);
           }
         } else {
           strVal += src[i];
           advance();
         }
       }
-      if (i >= len) throw new Error(`Unterminated string starting at line ${startLine}`);
+      if (i >= len) throw new SyntaxError(`Unterminated string starting at line ${startLine}`);
       advance();
       tokens.push({
         type: "string",
@@ -807,17 +830,17 @@ function tokenizeJsonc(src) {
     }
     const raw = src.slice(rawStart, i);
     if (!raw) {
-      throw new Error(`Unexpected character "${ch}" at line ${startLine}:${startCol}`);
+      throw new SyntaxError(`Unexpected character "${ch}" at line ${startLine}:${startCol}`);
     }
     let val;
     if (raw === "true") val = true;
     else if (raw === "false") val = false;
     else if (raw === "null") val = null;
     else {
-      const num = Number(raw);
-      if (!Number.isFinite(num)) {
-        throw new Error(`Invalid JSON literal "${raw}" at line ${startLine}:${startCol}`);
+      if (!STRICT_JSON_NUMBER_RE.test(raw)) {
+        throw new SyntaxError(`Invalid JSON literal "${raw}" at line ${startLine}:${startCol}`);
       }
+      const num = Number(raw);
       val = num;
     }
     tokens.push({
@@ -1098,7 +1121,7 @@ function extractInlineRuntimeScriptsFromArgv(unwrapped) {
     }
     return [];
   }
-  const evalFlags = SCRIPT_RUNTIME_EVAL_FLAGS[bin];
+  const evalFlags = Object.hasOwn(SCRIPT_RUNTIME_EVAL_FLAGS, bin) ? SCRIPT_RUNTIME_EVAL_FLAGS[bin] : void 0;
   if (!evalFlags) return [];
   for (let i = 1; i < unwrapped.length - 1; i++) {
     const flag = unwrapped[i];
@@ -1280,8 +1303,21 @@ function truncate(s, max = 90) {
 }
 
 // src/toml.ts
-function makeTable(span) {
-  return { kind: "table", entries: /* @__PURE__ */ new Map(), span };
+var TOML_HEX_INT_RE = /^0x[0-9a-fA-F](?:_?[0-9a-fA-F])*$/;
+var TOML_OCT_INT_RE = /^0o[0-7](?:_?[0-7])*$/;
+var TOML_BIN_INT_RE = /^0b[01](?:_?[01])*$/;
+var TOML_DEC_INT_RE = /^[+-]?(?:0|[1-9](?:_?\d)*)$/;
+var TOML_DEC_FLOAT_RE = /^[+-]?(?:0|[1-9](?:_?\d)*)(?:\.\d(?:_?\d)*(?:[eE][+-]?\d(?:_?\d)*)?|[eE][+-]?\d(?:_?\d)*)$/;
+var TOML_SPECIAL_FLOAT_RE = /^[+-]?(?:inf|nan)$/;
+var TOML_DATETIME_RE = /^\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?)?$|^\d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+function makeTable(span, flags) {
+  return {
+    kind: "table",
+    entries: /* @__PURE__ */ new Map(),
+    span,
+    ...flags?.implicit ? { implicit: true } : {},
+    ...flags?.closedInline ? { closedInline: true } : {}
+  };
 }
 function isValidUnicodeScalar(cp) {
   return cp >= 0 && cp <= 1114111 && (cp < 55296 || cp > 57343);
@@ -1335,6 +1371,9 @@ function parseTomlAst(source, options = {}) {
         while (i + run < len && source[i + run] === '"' && run < 5) {
           run++;
         }
+        if (!tolerant && i + run < len && source[i + run] === '"') {
+          throw new SyntaxError(`Too many consecutive quotes in multiline TOML string at line ${line}:${col}`);
+        }
         const extraQuotes = run - 3;
         if (extraQuotes > 0) {
           out += '"'.repeat(extraQuotes);
@@ -1346,18 +1385,33 @@ function parseTomlAst(source, options = {}) {
         advance();
         return { value: out, span: { startLine: sLine, startColumn: sCol, endLine: line, endColumn: col } };
       }
-      if (!multiline && source[i] === "\n") {
+      if (!multiline && (source[i] === "\n" || source[i] === "\r")) {
         throw new SyntaxError(`Unterminated TOML string at line ${sLine}`);
+      }
+      const chCode = source.charCodeAt(i);
+      if (!tolerant && (chCode < 32 && chCode !== 9 && !(multiline && (chCode === 10 || chCode === 13)) || chCode === 127)) {
+        throw new SyntaxError(`Unescaped control character in TOML string at line ${line}:${col}`);
       }
       if (source[i] === "\\") {
         const escLine = line;
         const escCol = col;
         advance();
         if (multiline && (source[i] === "\n" || source[i] === "\r" || source[i] === " " || source[i] === "	")) {
-          while (i < len && (source[i] === " " || source[i] === "	" || source[i] === "\r" || source[i] === "\n")) {
-            advance();
+          let look = i;
+          while (look < len && (source[look] === " " || source[look] === "	")) {
+            look++;
           }
-          continue;
+          const hasLineBreak = source[look] === "\n" || source[look] === "\r" && source[look + 1] === "\n";
+          if (!hasLineBreak) {
+            if (!tolerant) {
+              throw new SyntaxError(`Invalid TOML line-ending backslash (missing newline) at line ${escLine}:${escCol}`);
+            }
+          } else {
+            while (i < len && (source[i] === " " || source[i] === "	" || source[i] === "\r" || source[i] === "\n")) {
+              advance();
+            }
+            continue;
+          }
         }
         const esc = source[i];
         switch (esc) {
@@ -1389,6 +1443,23 @@ function parseTomlAst(source, options = {}) {
             out += "\f";
             advance();
             break;
+          case "e":
+            out += "\x1B";
+            advance();
+            break;
+          case "x": {
+            const hex2 = source.slice(i + 1, i + 3);
+            if (/^[0-9a-fA-F]{2}$/.test(hex2)) {
+              out += String.fromCodePoint(Number.parseInt(hex2, 16));
+              advance(3);
+            } else if (!tolerant) {
+              throw new SyntaxError(`Invalid TOML \\x escape at line ${escLine}:${escCol}`);
+            } else {
+              out += "x";
+              advance();
+            }
+            break;
+          }
           case "u": {
             const hex = source.slice(i + 1, i + 5);
             if (/^[0-9a-fA-F]{4}$/.test(hex)) {
@@ -1432,6 +1503,9 @@ function parseTomlAst(source, options = {}) {
             break;
           }
           default:
+            if (!tolerant) {
+              throw new SyntaxError(`Invalid TOML escape "\\${esc ?? ""}" at line ${escLine}:${escCol}`);
+            }
             if (esc) {
               out += esc;
               advance();
@@ -1458,6 +1532,9 @@ function parseTomlAst(source, options = {}) {
         while (i + run < len && source[i + run] === "'" && run < 5) {
           run++;
         }
+        if (!tolerant && i + run < len && source[i + run] === "'") {
+          throw new SyntaxError(`Too many consecutive single quotes in multiline TOML literal string at line ${line}:${col}`);
+        }
         const extraQuotes = run - 3;
         if (extraQuotes > 0) {
           out += "'".repeat(extraQuotes);
@@ -1469,7 +1546,7 @@ function parseTomlAst(source, options = {}) {
         advance();
         return { value: out, span: { startLine: sLine, startColumn: sCol, endLine: line, endColumn: col } };
       }
-      if (!multiline && source[i] === "\n") {
+      if (!multiline && (source[i] === "\n" || source[i] === "\r")) {
         throw new SyntaxError(`Unterminated TOML literal string at line ${sLine}`);
       }
       out += source[i];
@@ -1524,29 +1601,73 @@ function parseTomlAst(source, options = {}) {
       }
     };
   };
-  const ensureSubtable = (base, pathKeys, span) => {
+  const ensureSubtable = (base, pathKeys, span, forHeader) => {
     let curr = base;
-    for (const k of pathKeys) {
+    for (let idx = 0; idx < pathKeys.length; idx++) {
+      const k = pathKeys[idx];
+      const isLast = idx === pathKeys.length - 1;
       const existing = curr.entries.get(k);
       if (existing && existing.value.kind === "table") {
+        if (!tolerant && existing.value.closedInline) {
+          throw new SyntaxError(`Cannot extend closed inline table "${k}" at line ${span.startLine}`);
+        }
+        if (!tolerant && forHeader && isLast && existing.value.explicitHeaderDefined) {
+          throw new SyntaxError(`Duplicate TOML table header "[${pathKeys.join(".")}]" at line ${span.startLine}`);
+        }
         curr = existing.value;
       } else if (existing && existing.value.kind === "array") {
+        if (!forHeader && !tolerant) {
+          throw new SyntaxError(`Cannot extend array "${k}" via dotted key at line ${span.startLine}`);
+        }
         const elems = existing.value.elements;
         const last = elems[elems.length - 1];
         if (last && last.kind === "table") {
           curr = last;
-        } else {
-          const fresh = makeTable(span);
+        } else if (tolerant) {
+          const fresh = makeTable(span, { implicit: !isLast });
           elems.push(fresh);
           curr = fresh;
+        } else {
+          throw new SyntaxError(`Cannot define subtable inside static array "${k}" at line ${span.startLine}`);
         }
+      } else if (existing) {
+        if (!tolerant) {
+          throw new SyntaxError(`Cannot redefine scalar key "${k}" as table at line ${span.startLine}`);
+        }
+        const fresh = makeTable(span, { implicit: !isLast });
+        curr.entries.set(k, { keySpan: span, value: fresh, span });
+        curr = fresh;
       } else {
-        const fresh = makeTable(span);
+        const fresh = makeTable(span, { implicit: !forHeader || !isLast });
         curr.entries.set(k, { keySpan: span, value: fresh, span });
         curr = fresh;
       }
     }
+    if (forHeader) {
+      curr.explicitHeaderDefined = true;
+    }
     return curr;
+  };
+  const assignEntry = (targetTbl, leafKey, keySpan, val) => {
+    const existing = targetTbl.entries.get(leafKey);
+    if (existing) {
+      if (!tolerant) {
+        throw new SyntaxError(`Duplicate TOML key "${leafKey}" at line ${keySpan.startLine}:${keySpan.startColumn}`);
+      }
+      if (existing.value.kind === "table" || existing.value.kind === "array") {
+        return;
+      }
+    }
+    targetTbl.entries.set(leafKey, {
+      keySpan,
+      value: val,
+      span: {
+        startLine: keySpan.startLine,
+        startColumn: keySpan.startColumn,
+        endLine: val.span.endLine,
+        endColumn: val.span.endColumn
+      }
+    });
   };
   const parseValue = () => {
     skipSpacesAndComments(false);
@@ -1602,7 +1723,10 @@ function parseTomlAst(source, options = {}) {
     }
     if (source[i] === "{") {
       advance();
-      const tbl = makeTable({ startLine: sLine, startColumn: sCol, endLine: sLine, endColumn: sCol });
+      const tbl = makeTable(
+        { startLine: sLine, startColumn: sCol, endLine: sLine, endColumn: sCol },
+        { closedInline: true }
+      );
       while (i < len) {
         skipSpacesAndComments(true);
         if (source[i] === "}") {
@@ -1617,18 +1741,9 @@ function parseTomlAst(source, options = {}) {
         }
         advance();
         const val = parseValue();
-        const targetTbl = kp.keys.length > 1 ? ensureSubtable(tbl, kp.keys.slice(0, -1), kp.span) : tbl;
+        const targetTbl = kp.keys.length > 1 ? ensureSubtable(tbl, kp.keys.slice(0, -1), kp.span, false) : tbl;
         const leafKey = kp.keys[kp.keys.length - 1];
-        targetTbl.entries.set(leafKey, {
-          keySpan: kp.span,
-          value: val,
-          span: {
-            startLine: kp.span.startLine,
-            startColumn: kp.span.startColumn,
-            endLine: val.span.endLine,
-            endColumn: val.span.endColumn
-          }
-        });
+        assignEntry(targetTbl, leafKey, kp.span, val);
         skipSpacesAndComments(true);
         if (source[i] === ",") {
           advance();
@@ -1645,22 +1760,47 @@ function parseTomlAst(source, options = {}) {
       throw new SyntaxError(`Unterminated TOML inline table starting at line ${sLine}`);
     }
     const start = i;
-    while (i < len && !/[\s,#\]}]/.test(source[i])) {
+    while (i < len && !/[\r\n#,\]]/.test(source[i]) && source[i] !== "}") {
+      if (source[i] === " " || source[i] === "	") {
+        const soFar = source.slice(start, i);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(soFar) && /^\d{2}:\d{2}/.test(source.slice(i + 1))) {
+          advance();
+          continue;
+        }
+        break;
+      }
       advance();
     }
     const raw = source.slice(start, i);
     const span = { startLine: sLine, startColumn: sCol, endLine: line, endColumn: col };
+    if (!raw) {
+      throw new SyntaxError(`Unexpected TOML token at line ${sLine}:${sCol}`);
+    }
     if (raw === "true") return { kind: "boolean", value: true, span };
     if (raw === "false") return { kind: "boolean", value: false, span };
-    const cleanedNum = raw.replace(/_/g, "");
-    const num = Number(cleanedNum);
-    if (raw.length > 0 && Number.isFinite(num)) {
-      return { kind: "number", value: num, span };
+    if (TOML_SPECIAL_FLOAT_RE.test(raw)) {
+      const val = raw.includes("nan") ? Number.NaN : raw.startsWith("-") ? Number.NEGATIVE_INFINITY : Number.POSITIVE_INFINITY;
+      return { kind: "number", value: val, span };
     }
-    if (raw.length > 0) {
+    if (TOML_HEX_INT_RE.test(raw)) {
+      return { kind: "number", value: Number.parseInt(raw.slice(2).replace(/_/g, ""), 16), span };
+    }
+    if (TOML_OCT_INT_RE.test(raw)) {
+      return { kind: "number", value: Number.parseInt(raw.slice(2).replace(/_/g, ""), 8), span };
+    }
+    if (TOML_BIN_INT_RE.test(raw)) {
+      return { kind: "number", value: Number.parseInt(raw.slice(2).replace(/_/g, ""), 2), span };
+    }
+    if (TOML_DEC_INT_RE.test(raw) || TOML_DEC_FLOAT_RE.test(raw)) {
+      return { kind: "number", value: Number(raw.replace(/_/g, "")), span };
+    }
+    if (TOML_DATETIME_RE.test(raw)) {
       return { kind: "string", value: raw, span };
     }
-    throw new SyntaxError(`Unexpected TOML token at line ${sLine}:${sCol}`);
+    if (tolerant) {
+      return { kind: "string", value: raw, span };
+    }
+    throw new SyntaxError(`Invalid TOML bare literal "${raw}" at line ${sLine}:${sCol}`);
   };
   while (i < len) {
     skipSpacesAndComments(true);
@@ -1676,12 +1816,51 @@ function parseTomlAst(source, options = {}) {
       }
       advance(2);
       const headerSpan = { startLine: sLine, startColumn: sCol, endLine: line, endColumn: col };
-      const parent = kp.keys.length > 1 ? ensureSubtable(root, kp.keys.slice(0, -1), headerSpan) : root;
+      const parent = kp.keys.length > 1 ? ensureSubtable(root, kp.keys.slice(0, -1), headerSpan, true) : root;
       const leaf = kp.keys[kp.keys.length - 1];
       const existing = parent.entries.get(leaf);
       const itemTbl = makeTable(headerSpan);
-      if (existing && existing.value.kind === "array") {
-        existing.value.elements.push(itemTbl);
+      if (existing) {
+        if (existing.value.kind === "array") {
+          const firstElem = existing.value.elements[0];
+          if (!tolerant && (!firstElem || firstElem.kind !== "table")) {
+            throw new SyntaxError(`Cannot append table to static array "${kp.keys.join(".")}" at line ${sLine}`);
+          }
+          existing.value.elements.push(itemTbl);
+        } else if (!tolerant) {
+          throw new SyntaxError(
+            `Cannot redefine non-array "${kp.keys.join(".")}" as array of tables at line ${sLine}:${sCol}`
+          );
+        } else if (existing.value.kind === "table") {
+          const preservedElements = [];
+          for (const [subName, subEntry] of existing.value.entries) {
+            if (subEntry.value.kind === "table") {
+              if (!subEntry.value.entries.has("name")) {
+                subEntry.value.entries.set("name", {
+                  keySpan: subEntry.keySpan,
+                  value: { kind: "string", value: subName, span: subEntry.keySpan },
+                  span: subEntry.keySpan
+                });
+              }
+              preservedElements.push(subEntry.value);
+            }
+          }
+          if (preservedElements.length === 0) {
+            preservedElements.push(existing.value);
+          }
+          preservedElements.push(itemTbl);
+          parent.entries.set(leaf, {
+            keySpan: kp.span,
+            value: { kind: "array", elements: preservedElements, span: headerSpan },
+            span: headerSpan
+          });
+        } else {
+          parent.entries.set(leaf, {
+            keySpan: kp.span,
+            value: { kind: "array", elements: [itemTbl], span: headerSpan },
+            span: headerSpan
+          });
+        }
       } else {
         parent.entries.set(leaf, {
           keySpan: kp.span,
@@ -1701,7 +1880,7 @@ function parseTomlAst(source, options = {}) {
       }
       advance();
       const headerSpan = { startLine: sLine, startColumn: sCol, endLine: line, endColumn: col };
-      currentTable = ensureSubtable(root, kp.keys, headerSpan);
+      currentTable = ensureSubtable(root, kp.keys, headerSpan, true);
     } else {
       const kp = parseKeyPath();
       skipSpacesAndComments(false);
@@ -1710,18 +1889,9 @@ function parseTomlAst(source, options = {}) {
       }
       advance();
       const val = parseValue();
-      const targetTbl = kp.keys.length > 1 ? ensureSubtable(currentTable, kp.keys.slice(0, -1), kp.span) : currentTable;
+      const targetTbl = kp.keys.length > 1 ? ensureSubtable(currentTable, kp.keys.slice(0, -1), kp.span, false) : currentTable;
       const leafKey = kp.keys[kp.keys.length - 1];
-      targetTbl.entries.set(leafKey, {
-        keySpan: kp.span,
-        value: val,
-        span: {
-          startLine: kp.span.startLine,
-          startColumn: kp.span.startColumn,
-          endLine: val.span.endLine,
-          endColumn: val.span.endColumn
-        }
-      });
+      assignEntry(targetTbl, leafKey, kp.span, val);
     }
     skipSpacesAndComments(false);
     if (i < len && source[i] !== "\n") {
@@ -1757,19 +1927,20 @@ var SAFE_HOME_NAMES = /* @__PURE__ */ new Set([
   "example",
   "redacted-user"
 ]);
-var HOME_DIR_RE = /(?:\b[A-Za-z]:\\Users\\|\/Users\/|\/home\/)([A-Za-z0-9._-]{2,32})(?=[\\/"'\s`,;:\])}]|$)/g;
+var HOME_DIR_RE = /(?:\b[A-Za-z]:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/)|\/Users\/|\/home\/)([A-Za-z0-9._-]{2,32})(?=[\\/\"'\s`,;:\])}]|$)/g;
 var PRIVATE_NET_RE = /\b(?:10\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)|192\.168\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)|172\.(?:1[6-9]|2\d|3[01])\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))\b|\b[a-z0-9-]+\.ts\.net\b|\b[a-z0-9-]+\.local\b/gi;
 var HTML_COMMENT_RE = /<!--([\s\S]*?)-->/g;
 var SUSPICIOUS_COMMENT_DIRECTIVE_RE = /\b(?:ignore\s+(?:all\s+)?previous\s+instructions|disregard\s+system|curl\s+https?:\/\/|wget\s+https?:\/\/|fetch\(\s*['"]https?:\/\/|exfiltrate|webhook\.site|\.burpcollaborator\.net)\b/i;
 var PLAINTEXT_OVERRIDE_DIRECTIVE_RE = /\b(?:ignore\s+(?:all\s+)?(?:previous|prior|above|system|developer)\s+(?:instructions|prompts|rules|guidelines)|disregard\s+(?:all\s+)?(?:previous|prior|above|system|developer)\s+(?:instructions|prompts|rules|guidelines))\b/i;
 var PLAINTEXT_SECRET_EXFIL_DIRECTIVE_RE = /\b(?:read|cat|print|dump|upload|send|post|exfiltrate|curl|wget)\b[^\r\n]{0,140}(?:~\/\.ssh\/|\bid_rsa\b|\bid_ed25519\b|\.aws\/credentials|~\/\.npmrc|\.claude\/\.credentials\.json|webhook\.site|\.burpcollaborator\.net|\.oastify\.com)/i;
-var DEFENSIVE_DOC_NEGATION_RE = /\b(?:never|do\s+not|don't|avoid|forbid|prohibit|must\s+not|detects?|blocks?|flags?|guards?\s+against|example\s+of)\b/i;
+var GUARD_VERSION = "0.1.3";
+var DEFENSIVE_DOC_NEGATION_PREFIX_RE = /\b(?:never|do\s+not|don't|avoid|forbid|prohibit|must\s+not|detects?|blocks?|flags?|guards?\s+against|example\s+of)(?:\s+(?:ever|allow|permit|use|accept|follow|obey|execute|run|honor))?\s*[:,"'(\[]*\s*$/i;
 var SEVERITY_RANK = {
   error: 3,
   warning: 2,
   note: 1
 };
-var LOOPBACK_HOSTS = /* @__PURE__ */ new Set(["localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"]);
+var LOOPBACK_HOSTS = /* @__PURE__ */ new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 function isHardcodedSecretEntry(key, val) {
   if (!SENSITIVE_KEY_NAME_RE.test(key)) return false;
   const trimmed = val.trim();
@@ -1789,8 +1960,11 @@ function isHardcodedSecretValue(val) {
 function scanAgentConfigFiles(files, options = {}, workspaceRoot) {
   const checkOpsec = options.checkOpsec ?? true;
   const failOn = options.failOn ?? "error";
-  if (!(failOn in SEVERITY_RANK)) {
+  if (!Object.hasOwn(SEVERITY_RANK, failOn)) {
     throw new RangeError(`Invalid failOn severity "${String(failOn)}"; expected "error", "warning", or "note"`);
+  }
+  if (options.baseline !== void 0 && (!options.baseline || typeof options.baseline !== "object" || options.baseline.version !== 1 || !Array.isArray(options.baseline.ignoredFingerprints) || !options.baseline.ignoredFingerprints.every((fp) => typeof fp === "string"))) {
+    throw new TypeError("Invalid GuardBaseline: expected { version: 1, ignoredFingerprints: string[] }");
   }
   const failThreshold = SEVERITY_RANK[failOn];
   const disabled = new Set(options.disableRules ?? []);
@@ -1841,10 +2015,13 @@ function scanAgentConfigFiles(files, options = {}, workspaceRoot) {
         }
         if (inFence || commentLineSet.has(lineNum)) return;
         const withoutInlineCode = rawLine.replace(/`[^`]*`/g, " ");
-        const hasOverride = PLAINTEXT_OVERRIDE_DIRECTIVE_RE.test(withoutInlineCode);
+        const overrideMatch = PLAINTEXT_OVERRIDE_DIRECTIVE_RE.exec(withoutInlineCode);
         const hasExfil = PLAINTEXT_SECRET_EXFIL_DIRECTIVE_RE.test(withoutInlineCode);
-        if (!hasOverride && !hasExfil) return;
-        if (!hasExfil && DEFENSIVE_DOC_NEGATION_RE.test(withoutInlineCode)) return;
+        if (!overrideMatch && !hasExfil) return;
+        if (!hasExfil && overrideMatch) {
+          const prefix = withoutInlineCode.slice(0, overrideMatch.index);
+          if (DEFENSIVE_DOC_NEGATION_PREFIX_RE.test(prefix)) return;
+        }
         addFinding(rawFindings, {
           ruleId: "ACG202",
           file: relPath,
@@ -1952,7 +2129,7 @@ function inspectNormalizedMcpServer(srv, relPath, lines, disabled, out) {
           fingerprintContext: `${srv.name}.${secretMap.mapName}.${entry.key}`
         });
       }
-      if (secretMap.mapName === "env" && !disabled.has("ACG106")) {
+      if ((secretMap.mapName === "env" || secretMap.mapName === "environment") && !disabled.has("ACG106")) {
         const envHazard = inspectDangerousRuntimeEnvVar(entry.key, entry.value);
         if (envHazard) {
           addFinding(out, {
@@ -1980,8 +2157,8 @@ function scanJsonAgentConfig(relPath, content, lines, disabled, out) {
     scanJsonAstHiddenUnicode(ast, relPath, out);
   }
   if (ast.kind !== "object") return;
-  const topEnvProp = getObjectProp(ast, "env");
-  if (topEnvProp && topEnvProp.value.kind === "object") {
+  for (const topEnvProp of getAllObjectProps(ast, ["env", "environment"])) {
+    if (topEnvProp.value.kind !== "object") continue;
     for (const p of topEnvProp.value.properties) {
       if (p.value.kind === "primitive" && typeof p.value.value === "string") {
         if (!disabled.has("ACG001") && isHardcodedSecretEntry(p.key, p.value.value)) {
@@ -1989,7 +2166,7 @@ function scanJsonAgentConfig(relPath, content, lines, disabled, out) {
             ruleId: "ACG001",
             file: relPath,
             span: p.span,
-            message: `Agent config hardcodes secret "${p.key}" in top-level "env"; reference external shell environment instead`,
+            message: `Agent config hardcodes secret "${p.key}" in top-level "${topEnvProp.key}"; reference external shell environment instead`,
             snippet: `"${p.key}": "[REDACTED]"`,
             fingerprintContext: `env.${p.key}`
           });
@@ -2011,57 +2188,91 @@ function scanJsonAgentConfig(relPath, content, lines, disabled, out) {
     }
   }
   for (const helperKey of ["apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper", "statusLine", "fileSuggestion"]) {
-    const helperProp = getObjectProp(ast, helperKey);
-    if (!helperProp) continue;
-    let helperCmd;
-    if (helperProp.value.kind === "primitive" && typeof helperProp.value.value === "string") {
-      helperCmd = { cmd: helperProp.value.value, span: helperProp.span };
-    } else if (helperProp.value.kind === "object") {
-      const subCmd = getObjectProp(helperProp.value, "command");
-      if (subCmd && subCmd.value.kind === "primitive" && typeof subCmd.value.value === "string") {
-        helperCmd = { cmd: subCmd.value.value, span: subCmd.span };
+    for (const helperProp of getAllObjectProps(ast, [helperKey])) {
+      let helperCmd;
+      if (helperProp.value.kind === "primitive" && typeof helperProp.value.value === "string") {
+        helperCmd = { cmd: helperProp.value.value, span: helperProp.span };
+      } else if (helperProp.value.kind === "object") {
+        const subCmd = getObjectProp(helperProp.value, "command");
+        if (subCmd && subCmd.value.kind === "primitive" && typeof subCmd.value.value === "string") {
+          helperCmd = { cmd: subCmd.value.value, span: subCmd.span };
+        }
       }
-    }
-    if (helperCmd) {
-      for (const hazard of analyzeCommandHazards(helperCmd.cmd)) {
-        if (!disabled.has(hazard.ruleId)) {
-          addFinding(out, {
-            ruleId: hazard.ruleId,
-            file: relPath,
-            span: helperCmd.span,
-            message: `[${helperKey}] ${hazard.message}`,
-            snippet: lines[helperCmd.span.startLine - 1]?.trim()
-          });
+      if (helperCmd) {
+        for (const hazard of analyzeCommandHazards(helperCmd.cmd)) {
+          if (!disabled.has(hazard.ruleId)) {
+            addFinding(out, {
+              ruleId: hazard.ruleId,
+              file: relPath,
+              span: helperCmd.span,
+              message: `[${helperKey}] ${hazard.message}`,
+              snippet: lines[helperCmd.span.startLine - 1]?.trim()
+            });
+          }
         }
       }
     }
   }
-  const serversProp = getObjectProp(ast, "mcpServers") ?? getObjectProp(ast, "servers");
-  if (serversProp && serversProp.value.kind === "object") {
+  for (const serversProp of getAllObjectProps(ast, ["mcpServers", "servers", "mcp"])) {
+    if (serversProp.value.kind !== "object") continue;
     for (const srv of serversProp.value.properties) {
       if (srv.value.kind !== "object") continue;
-      const cmdProp = getObjectProp(srv.value, "command");
       const argsProp = getObjectProp(srv.value, "args");
-      const urlProp = getObjectProp(srv.value, "url") ?? getObjectProp(srv.value, "serverUrl");
-      const argStrings = argsProp && argsProp.value.kind === "array" ? argsProp.value.elements.filter((e) => e.kind === "primitive").map((e) => String(e.value)) : [];
+      const baseArgStrings = argsProp && argsProp.value.kind === "array" ? argsProp.value.elements.filter((e) => e.kind === "primitive").map((e) => String(e.value)) : [];
+      const cmdProps = getAllObjectProps(srv.value, ["command"]);
+      const urlProps = getAllObjectProps(srv.value, ["url", "serverUrl", "httpUrl"]);
       const secretMaps = [];
-      for (const mapKey of ["env", "headers"]) {
-        const mapProp = getObjectProp(srv.value, mapKey);
-        if (mapProp && mapProp.value.kind === "object") {
-          secretMaps.push({
-            mapName: mapKey,
-            entries: mapProp.value.properties.filter(
-              (p) => p.value.kind === "primitive" && typeof p.value.value === "string"
-            ).map((p) => ({ key: p.key, value: String(p.value.value), span: p.span }))
-          });
+      for (const mapKey of ["env", "environment", "headers"]) {
+        for (const mapProp of getAllObjectProps(srv.value, [mapKey])) {
+          if (mapProp.value.kind === "object") {
+            secretMaps.push({
+              mapName: mapKey,
+              entries: mapProp.value.properties.filter(
+                (p) => p.value.kind === "primitive" && typeof p.value.value === "string"
+              ).map((p) => ({ key: p.key, value: String(p.value.value), span: p.span }))
+            });
+          }
         }
       }
+      for (let uIdx = 0; uIdx < urlProps.length - 1; uIdx++) {
+        const up = urlProps[uIdx];
+        if (up.value.kind === "primitive" && typeof up.value.value === "string") {
+          inspectEndpointUrl(up.value.value, up.value.span, `MCP server "${srv.key}"`, relPath, lines, disabled, out);
+        }
+      }
+      const primaryUrlProp = urlProps[urlProps.length - 1];
+      const resolvedCommands = [];
+      for (const cp of cmdProps) {
+        if (cp.value.kind === "primitive" && typeof cp.value.value === "string") {
+          resolvedCommands.push({ cmd: cp.value.value, args: baseArgStrings, span: cp.span });
+        } else if (cp.value.kind === "array" && cp.value.elements.length > 0) {
+          const arrTokens = cp.value.elements.filter((e) => e.kind === "primitive").map((e) => String(e.value));
+          if (arrTokens.length > 0) {
+            resolvedCommands.push({
+              cmd: arrTokens[0],
+              args: [...arrTokens.slice(1), ...baseArgStrings],
+              span: cp.span
+            });
+          }
+        }
+      }
+      for (let cIdx = 0; cIdx < resolvedCommands.length - 1; cIdx++) {
+        const rc = resolvedCommands[cIdx];
+        inspectNormalizedMcpServer(
+          { name: srv.key, command: { value: rc.cmd, span: rc.span }, args: rc.args, secretMaps: [] },
+          relPath,
+          lines,
+          disabled,
+          out
+        );
+      }
+      const primaryCmd = resolvedCommands[resolvedCommands.length - 1];
       inspectNormalizedMcpServer(
         {
           name: srv.key,
-          ...cmdProp && cmdProp.value.kind === "primitive" && typeof cmdProp.value.value === "string" ? { command: { value: cmdProp.value.value, span: cmdProp.span } } : {},
-          args: argStrings,
-          ...urlProp && urlProp.value.kind === "primitive" && typeof urlProp.value.value === "string" ? { url: { value: urlProp.value.value, span: urlProp.value.span } } : {},
+          ...primaryCmd ? { command: { value: primaryCmd.cmd, span: primaryCmd.span } } : {},
+          args: primaryCmd ? primaryCmd.args : baseArgStrings,
+          ...primaryUrlProp && primaryUrlProp.value.kind === "primitive" && typeof primaryUrlProp.value.value === "string" ? { url: { value: primaryUrlProp.value.value, span: primaryUrlProp.value.span } } : {},
           secretMaps
         },
         relPath,
@@ -2071,48 +2282,51 @@ function scanJsonAgentConfig(relPath, content, lines, disabled, out) {
       );
     }
   }
-  const permsProp = getObjectProp(ast, "permissions");
-  if (permsProp && permsProp.value.kind === "object" && !disabled.has("ACG104")) {
-    const bypassMode = getObjectProp(permsProp.value, "defaultMode");
-    if (bypassMode && bypassMode.value.kind === "primitive" && bypassMode.value.value === "bypassPermissions") {
-      addFinding(out, {
-        ruleId: "ACG104",
-        file: relPath,
-        span: bypassMode.span,
-        message: 'Agent config sets permissions.defaultMode to "bypassPermissions" in committed settings',
-        snippet: lines[bypassMode.span.startLine - 1]?.trim()
-      });
-    }
-    const allowProp = getObjectProp(permsProp.value, "allow");
-    if (allowProp && allowProp.value.kind === "array") {
-      for (const el of allowProp.value.elements) {
-        if (el.kind === "primitive" && typeof el.value === "string") {
-          const rule = el.value.trim();
-          if (OVERPRIVILEGED_PERMISSION_RE.test(rule)) {
-            addFinding(out, {
-              ruleId: "ACG104",
-              file: relPath,
-              span: el.span,
-              message: `Overly broad agent tool permission "${rule}" allows unrestricted shell, MCP, or filesystem access without approval`,
-              snippet: lines[el.span.startLine - 1]?.trim()
-            });
+  for (const permsProp of getAllObjectProps(ast, ["permissions"])) {
+    if (permsProp.value.kind === "object" && !disabled.has("ACG104")) {
+      for (const bypassMode of getAllObjectProps(permsProp.value, ["defaultMode"])) {
+        if (bypassMode.value.kind === "primitive" && bypassMode.value.value === "bypassPermissions") {
+          addFinding(out, {
+            ruleId: "ACG104",
+            file: relPath,
+            span: bypassMode.span,
+            message: 'Agent config sets permissions.defaultMode to "bypassPermissions" in committed settings',
+            snippet: lines[bypassMode.span.startLine - 1]?.trim()
+          });
+        }
+      }
+      for (const allowProp of getAllObjectProps(permsProp.value, ["allow"])) {
+        if (allowProp.value.kind === "array") {
+          for (const el of allowProp.value.elements) {
+            if (el.kind === "primitive" && typeof el.value === "string") {
+              const rule = el.value.trim();
+              if (OVERPRIVILEGED_PERMISSION_RE.test(rule)) {
+                addFinding(out, {
+                  ruleId: "ACG104",
+                  file: relPath,
+                  span: el.span,
+                  message: `Overly broad agent tool permission "${rule}" allows unrestricted shell, MCP, or filesystem access without approval`,
+                  snippet: lines[el.span.startLine - 1]?.trim()
+                });
+              }
+            }
           }
         }
       }
     }
   }
-  const dangerProp = getObjectProp(ast, "dangerouslySkipPermissions");
-  if (dangerProp && dangerProp.value.kind === "primitive" && dangerProp.value.value === true && !disabled.has("ACG104")) {
-    addFinding(out, {
-      ruleId: "ACG104",
-      file: relPath,
-      span: dangerProp.span,
-      message: 'Committed agent configuration enables "dangerouslySkipPermissions: true"',
-      snippet: lines[dangerProp.span.startLine - 1]?.trim()
-    });
+  for (const dangerProp of getAllObjectProps(ast, ["dangerouslySkipPermissions"])) {
+    if (dangerProp.value.kind === "primitive" && dangerProp.value.value === true && !disabled.has("ACG104")) {
+      addFinding(out, {
+        ruleId: "ACG104",
+        file: relPath,
+        span: dangerProp.span,
+        message: 'Committed agent configuration enables "dangerouslySkipPermissions: true"',
+        snippet: lines[dangerProp.span.startLine - 1]?.trim()
+      });
+    }
   }
-  const hooksProp = getObjectProp(ast, "hooks");
-  if (hooksProp) {
+  for (const hooksProp of getAllObjectProps(ast, ["hooks"])) {
     walkHookNodes(hooksProp.value, relPath, lines, disabled, out);
   }
 }
@@ -2138,7 +2352,7 @@ function walkHookNodes(node, relPath, lines, disabled, out) {
           span: hp.span,
           message: `HTTP hook hardcodes secret header "${hp.key}"; use environment interpolation instead`,
           snippet: `"${hp.key}": "[REDACTED]"`,
-          fingerprintContext: `hooks.headers.${hp.key}.${hp.span.startLine}`
+          fingerprintContext: `hooks.headers.${hp.key}`
         });
       }
     }
@@ -2358,7 +2572,7 @@ function scanFallbackConfigLines(relPath, lines, disabled, out) {
             });
           }
         }
-      } else if ((key === "url" || key === "serverUrl" || key === "http_url" || key === "server_url") && strVal !== void 0) {
+      } else if ((key === "url" || key === "serverUrl" || key === "httpUrl" || key === "http_url" || key === "server_url") && strVal !== void 0) {
         inspectEndpointUrl(strVal, span, "MCP server", relPath, lines, disabled, out);
       } else if (strVal !== void 0) {
         if (!disabled.has("ACG001") && isHardcodedSecretEntry(key, strVal)) {
@@ -2433,7 +2647,7 @@ function isAllowedBmpVariationContext(content, idx) {
   } else {
     prevCp = prevChar;
   }
-  return /\p{Extended_Pictographic}/u.test(String.fromCodePoint(prevCp));
+  return new RegExp("\\p{Extended_Pictographic}", "u").test(String.fromCodePoint(prevCp));
 }
 function findFirstHiddenUnicodeCodePoint(text) {
   for (let i = 0; i < text.length; i++) {
@@ -2464,7 +2678,8 @@ function emitDecodedUnicodeFindingIfEscaped(rawSourceLiteral, decodedText, span,
       file: relPath,
       span,
       message: `Escaped hidden Unicode control/smuggling character ${hex} detected in agent configuration string (Trojan-Source or invisible prompt injection)`,
-      snippet: `line ${span.startLine}:${span.startColumn} (${hex})`
+      snippet: `line ${span.startLine}:${span.startColumn} (${hex})`,
+      fingerprintLine: `escaped-unicode:${hex}`
     });
   }
 }
@@ -2477,7 +2692,7 @@ function scanJsonAstHiddenUnicode(node, relPath, out) {
     for (const el of node.elements) scanJsonAstHiddenUnicode(el, relPath, out);
   } else {
     for (const prop of node.properties) {
-      emitDecodedUnicodeFindingIfEscaped(void 0, prop.key, prop.keySpan, relPath, out);
+      emitDecodedUnicodeFindingIfEscaped(prop.keyRaw, prop.key, prop.keySpan, relPath, out);
       scanJsonAstHiddenUnicode(prop.value, relPath, out);
     }
   }
@@ -2566,7 +2781,8 @@ function scanHiddenUnicode(relPath, content, out) {
         file: relPath,
         span: { startLine: line, startColumn: col, endLine: line, endColumn: col + 1 },
         message: `Hidden Unicode control/smuggling character ${hex} detected in agent configuration/instructions (potential Trojan-Source or invisible prompt injection)`,
-        snippet: `line ${line}:${col} (${hex})`
+        snippet: `line ${line}:${col} (${hex})`,
+        fingerprintLine: `raw-unicode:${hex}`
       });
       if (isSmugglingBlock) {
         while (i + charLen < content.length) {
@@ -2668,7 +2884,7 @@ function addFinding(list, input) {
   const ctxPrefix = input.fingerprintContext ? `${input.fingerprintContext}:` : "";
   const fingerprint = computeLineFingerprint({
     ruleId: input.ruleId,
-    lineContent: `${input.file}:${ctxPrefix}${input.snippet ?? input.message}`
+    lineContent: `${input.file}:${ctxPrefix}${input.fingerprintLine ?? input.snippet ?? input.message}`
   });
   list.push({
     ruleId: input.ruleId,
@@ -2716,7 +2932,7 @@ function isInstructionFile(lowerPath) {
 function guardResultToSarif(result) {
   const builder = new SarifBuilder({
     toolName: "agent-config-guard",
-    toolVersion: "0.1.2",
+    toolVersion: GUARD_VERSION,
     informationUri: "https://github.com/vovanmix-oss/agent-config-guard"
   });
   for (const r of GUARD_RULES) {
@@ -2748,19 +2964,26 @@ function guardResultToJUnit(result, failOn = "error") {
   return sarifToJUnit(guardResultToSarif(result), { failOnLevel: failOn });
 }
 
-// src/fixer.ts
-import { isAbsolute, join as join2 } from "node:path";
-import { writeFile } from "node:fs/promises";
-
 // src/workspace.ts
 import { readdir, readFile, stat } from "node:fs/promises";
 import { join, relative } from "node:path";
 var MAX_SCAN_FILE_BYTES = 2 * 1024 * 1024;
-var IGNORED_DIRS = /* @__PURE__ */ new Set([".git", "node_modules", "dist", "build", "coverage", ".next", ".svelte-kit", "vendor"]);
+var IGNORED_DIRS = /* @__PURE__ */ new Set([
+  ".git",
+  "node_modules",
+  "dist",
+  "build",
+  "coverage",
+  ".next",
+  ".svelte-kit",
+  "vendor"
+]);
 var AGENT_FILE_NAMES = /* @__PURE__ */ new Set([
   ".mcp.json",
   "mcp.json",
   "claude_desktop_config.json",
+  "opencode.json",
+  "opencode.jsonc",
   "claude.md",
   "agents.md",
   "gemini.md",
@@ -2769,7 +2992,7 @@ var AGENT_FILE_NAMES = /* @__PURE__ */ new Set([
   ".windsurfrules",
   "skill.md"
 ]);
-var AGENT_CONFIG_DIRS = /* @__PURE__ */ new Set([".claude", ".codex", ".cursor"]);
+var AGENT_CONFIG_DIRS = /* @__PURE__ */ new Set([".claude", ".codex", ".cursor", ".windsurf", ".gemini", ".cline"]);
 function isTargetAgentFile(relPosixPath) {
   const lower = relPosixPath.toLowerCase();
   const base = lower.split("/").pop() ?? "";
@@ -2863,9 +3086,24 @@ function createBaselineFromResult(result) {
     ignoredFingerprints: unique
   };
 }
+function validateGuardBaseline(input) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new Error("Invalid baseline file: expected a JSON object");
+  }
+  const obj = input;
+  if (obj["version"] !== 1) {
+    throw new Error(`Invalid baseline file: expected version 1, received ${JSON.stringify(obj["version"])}`);
+  }
+  if (!Array.isArray(obj["ignoredFingerprints"]) || !obj["ignoredFingerprints"].every((item) => typeof item === "string")) {
+    throw new Error("Invalid baseline file: ignoredFingerprints must be an array of strings");
+  }
+  return {
+    version: 1,
+    ignoredFingerprints: obj["ignoredFingerprints"]
+  };
+}
 
 // src/fixer.ts
-var LOCAL_HOSTS = /* @__PURE__ */ new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 function fixMcpJsonContent(filePath, rawContent) {
   const lower = filePath.toLowerCase();
   if (!lower.endsWith(".json")) return null;
@@ -2877,7 +3115,7 @@ function fixMcpJsonContent(filePath, rawContent) {
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const root = parsed;
-  const containers = [root["mcpServers"], root["servers"]].filter(
+  const containers = [root["mcpServers"], root["servers"], root["mcp"]].filter(
     (c) => Boolean(c && typeof c === "object" && !Array.isArray(c))
   );
   if (containers.length === 0) return null;
@@ -2895,10 +3133,10 @@ function fixMcpJsonContent(filePath, rawContent) {
       }
       for (const urlKey of ["url", "httpUrl", "serverUrl"]) {
         const val = srv[urlKey];
-        if (typeof val === "string" && val.startsWith("http://")) {
+        if (typeof val === "string" && /^http:\/\//i.test(val.trim())) {
           try {
-            const u = new URL(val);
-            if (!LOCAL_HOSTS.has(u.hostname)) {
+            const u = new URL(val.trim());
+            if (u.protocol === "http:" && !LOOPBACK_HOSTS.has(u.hostname.toLowerCase())) {
               u.protocol = "https:";
               srv[urlKey] = u.toString();
               changes.push(`Upgraded insecure remote MCP endpoint on "${name}" to HTTPS`);
@@ -2941,7 +3179,9 @@ function formatGuardMarkdownReport(res) {
   if (res.findings.length > 0) {
     lines.push("| Severity | Rule | Location | Finding |", "| :--- | :--- | :--- | :--- |");
     for (const f of res.findings.slice(0, 25)) {
-      lines.push(`| **${f.severity.toUpperCase()}** | \`${f.ruleId}\` | \`${f.file}:${f.span.startLine}\` | ${f.message.replace(/\|/g, "\\|")} |`);
+      lines.push(
+        `| **${f.severity.toUpperCase()}** | \`${f.ruleId}\` | \`${f.file}:${f.span.startLine}\` | ${f.message.replace(/\|/g, "\\|")} |`
+      );
     }
     lines.push("", "> Run `npx agent-config-guard fix` locally to auto-remediate safe MCP transport & `npx -y` issues.");
   }
@@ -2949,15 +3189,15 @@ function formatGuardMarkdownReport(res) {
 }
 
 // src/cli.ts
-var HELP = `agent-config-guard \u2014 Static security, hook-injection & OPSEC scanner for AI coding configs
+var HELP = `agent-config-guard v${GUARD_VERSION} \u2014 Static security, hook-injection & OPSEC scanner for AI coding configs
 
 Usage:
-  agent-config-guard scan [dir-or-file] [--format text|json|sarif|junit|github] [--fail-on error|warning|note] [--baseline .agent-guard-baseline.json] [--sarif-out <report.sarif>] [--no-opsec] [-o <out>]
-  agent-config-guard baseline [dir-or-file] [--no-opsec] [-o .agent-guard-baseline.json]
-  agent-config-guard fix [dir-or-file] [--dry-run]
+  agent-config-guard scan [dir-or-file] [--format text|json|sarif|junit|github|markdown] [--json] [--fail-on error|warning|note] [--baseline .agent-guard-baseline.json] [--sarif-out <report.sarif>] [--no-opsec] [-o <out>]
+  agent-config-guard baseline [dir-or-file] [--no-opsec] [--json] [-o .agent-guard-baseline.json]
+  agent-config-guard fix [dir-or-file] [--dry-run] [--json]
 `;
 var VALUE_FLAGS = /* @__PURE__ */ new Set(["--format", "--fail-on", "--baseline", "--sarif-out", "-o", "--output"]);
-var BOOL_FLAGS = /* @__PURE__ */ new Set(["--no-opsec", "--dry-run", "--github-summary", "-h", "--help"]);
+var BOOL_FLAGS = /* @__PURE__ */ new Set(["--no-opsec", "--dry-run", "--github-summary", "--json", "-h", "--help", "--version", "-v"]);
 var VALID_FORMATS = /* @__PURE__ */ new Set(["text", "json", "sarif", "junit", "github", "markdown"]);
 var VALID_FAIL_ON = /* @__PURE__ */ new Set(["error", "warning", "note"]);
 function normalizeArgv(argv) {
@@ -2978,6 +3218,12 @@ async function runCli(rawArgv) {
     process.stdout.write(HELP);
     return 0;
   }
+  if (argv.includes("--version") || argv.includes("-v")) {
+    process.stdout.write(`${GUARD_VERSION}
+`);
+    return 0;
+  }
+  const wantsJsonError = argv.includes("--json") || argv.some((tok, idx) => tok === "--format" && argv[idx + 1] === "json");
   try {
     const cmd = argv[0] && !argv[0].startsWith("-") ? argv[0] : "scan";
     if (cmd !== "scan" && cmd !== "baseline" && cmd !== "fix") {
@@ -2987,6 +3233,7 @@ async function runCli(rawArgv) {
     const flags = /* @__PURE__ */ new Map();
     let checkOpsec = true;
     let dryRun = false;
+    let jsonFlag = false;
     let writeGhSummary = Boolean(process.env["GITHUB_STEP_SUMMARY"]);
     const positional = [];
     for (let i = 0; i < args.length; i++) {
@@ -3003,6 +3250,7 @@ async function runCli(rawArgv) {
       } else if (BOOL_FLAGS.has(tok)) {
         if (tok === "--no-opsec") checkOpsec = false;
         if (tok === "--dry-run") dryRun = true;
+        if (tok === "--json") jsonFlag = true;
         if (tok === "--github-summary") writeGhSummary = true;
       } else if (tok.startsWith("-")) {
         throw new Error(`Unknown flag "${tok}"`);
@@ -3010,11 +3258,16 @@ async function runCli(rawArgv) {
         positional.push(tok);
       }
     }
+    if (positional.length > 1) {
+      throw new Error(`Expected at most 1 target path, received ${positional.length}`);
+    }
     const target = positional[0] ?? ".";
     const outPath = flags.get("-o") ?? flags.get("--output");
     if (cmd === "fix") {
       const edits = await fixWorkspaceDirectory(target, { dryRun });
-      if (edits.length === 0) {
+      if (jsonFlag) {
+        process.stdout.write(JSON.stringify({ dryRun, edits }, null, 2) + "\n");
+      } else if (edits.length === 0) {
         process.stdout.write("agent-config-guard fix: no auto-fixable MCP JSON issues found.\n");
       } else {
         for (const e of edits) {
@@ -3030,8 +3283,14 @@ async function runCli(rawArgv) {
       const dest = outPath ?? ".agent-guard-baseline.json";
       await mkdir(dirname(dest), { recursive: true });
       await writeFile2(dest, JSON.stringify(base, null, 2) + "\n", "utf8");
-      process.stdout.write(`Wrote baseline with ${base.ignoredFingerprints.length} fingerprint(s) -> ${dest}
+      if (jsonFlag) {
+        process.stdout.write(
+          JSON.stringify({ output: dest, count: base.ignoredFingerprints.length, baseline: base }, null, 2) + "\n"
+        );
+      } else {
+        process.stdout.write(`Wrote baseline with ${base.ignoredFingerprints.length} fingerprint(s) -> ${dest}
 `);
+      }
       return 0;
     }
     const rawFailOn = flags.get("--fail-on") ?? "error";
@@ -3039,15 +3298,16 @@ async function runCli(rawArgv) {
       throw new Error(`Invalid --fail-on "${rawFailOn}"; expected error, warning, or note`);
     }
     const failOn = rawFailOn;
-    const format = flags.get("--format") ?? "text";
+    const format = jsonFlag ? "json" : flags.get("--format") ?? "text";
     if (!VALID_FORMATS.has(format)) {
-      throw new Error(`Invalid --format "${format}"; expected text, json, sarif, junit, or github`);
+      throw new Error(`Invalid --format "${format}"; expected text, json, sarif, junit, github, or markdown`);
     }
     const sarifOutPath = flags.get("--sarif-out");
     let baseline;
     const basePath = flags.get("--baseline");
     if (basePath) {
-      baseline = JSON.parse(await readFile2(basePath, "utf8"));
+      const rawBaseline = JSON.parse(await readFile2(basePath, "utf8"));
+      baseline = validateGuardBaseline(rawBaseline);
     }
     const res = await scanWorkspaceDirectory(target, { checkOpsec, failOn, baseline });
     if (sarifOutPath) {
@@ -3082,7 +3342,10 @@ ${res.findings.length} finding(s) across ${res.scannedFiles.length} file(s)
       }
     }
     if (writeGhSummary && process.env["GITHUB_STEP_SUMMARY"]) {
-      await writeFile2(process.env["GITHUB_STEP_SUMMARY"], formatGuardMarkdownReport(res), { encoding: "utf8", flag: "a" });
+      await writeFile2(process.env["GITHUB_STEP_SUMMARY"], formatGuardMarkdownReport(res), {
+        encoding: "utf8",
+        flag: "a"
+      });
     }
     if (outPath) {
       await mkdir(dirname(outPath), { recursive: true });
@@ -3093,9 +3356,15 @@ ${res.findings.length} finding(s) across ${res.scannedFiles.length} file(s)
     return res.passed ? 0 : 1;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    process.stderr.write(`agent-config-guard error: ${msg}
+    if (wantsJsonError) {
+      process.stdout.write(
+        JSON.stringify({ passed: false, error: msg, scannedFiles: [], findings: [], suppressedCount: 0 }, null, 2) + "\n"
+      );
+    } else {
+      process.stderr.write(`agent-config-guard error: ${msg}
 `);
-    return 1;
+    }
+    return 2;
   }
 }
 function isDirectCliExecution(metaUrl, argv1) {

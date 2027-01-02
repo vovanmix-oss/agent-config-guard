@@ -4,21 +4,21 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { sarifToGitHubAnnotations, serializeJUnit } from 'ci-report-kit';
-import { guardResultToJUnit, guardResultToSarif } from './scanner.js';
-import type { GuardBaseline } from './types.js';
 import { fixWorkspaceDirectory, formatGuardMarkdownReport } from './fixer.js';
-import { createBaselineFromResult, scanWorkspaceDirectory } from './workspace.js';
+import { GUARD_VERSION, guardResultToJUnit, guardResultToSarif } from './scanner.js';
+import type { GuardBaseline } from './types.js';
+import { createBaselineFromResult, scanWorkspaceDirectory, validateGuardBaseline } from './workspace.js';
 
-const HELP = `agent-config-guard — Static security, hook-injection & OPSEC scanner for AI coding configs
+const HELP = `agent-config-guard v${GUARD_VERSION} — Static security, hook-injection & OPSEC scanner for AI coding configs
 
 Usage:
-  agent-config-guard scan [dir-or-file] [--format text|json|sarif|junit|github] [--fail-on error|warning|note] [--baseline .agent-guard-baseline.json] [--sarif-out <report.sarif>] [--no-opsec] [-o <out>]
-  agent-config-guard baseline [dir-or-file] [--no-opsec] [-o .agent-guard-baseline.json]
-  agent-config-guard fix [dir-or-file] [--dry-run]
+  agent-config-guard scan [dir-or-file] [--format text|json|sarif|junit|github|markdown] [--json] [--fail-on error|warning|note] [--baseline .agent-guard-baseline.json] [--sarif-out <report.sarif>] [--no-opsec] [-o <out>]
+  agent-config-guard baseline [dir-or-file] [--no-opsec] [--json] [-o .agent-guard-baseline.json]
+  agent-config-guard fix [dir-or-file] [--dry-run] [--json]
 `;
 
 const VALUE_FLAGS = new Set(['--format', '--fail-on', '--baseline', '--sarif-out', '-o', '--output']);
-const BOOL_FLAGS = new Set(['--no-opsec', '--dry-run', '--github-summary', '-h', '--help']);
+const BOOL_FLAGS = new Set(['--no-opsec', '--dry-run', '--github-summary', '--json', '-h', '--help', '--version', '-v']);
 const VALID_FORMATS = new Set(['text', 'json', 'sarif', 'junit', 'github', 'markdown']);
 const VALID_FAIL_ON = new Set(['error', 'warning', 'note']);
 
@@ -41,6 +41,14 @@ export async function runCli(rawArgv: string[]): Promise<number> {
     process.stdout.write(HELP);
     return 0;
   }
+  if (argv.includes('--version') || argv.includes('-v')) {
+    process.stdout.write(`${GUARD_VERSION}\n`);
+    return 0;
+  }
+
+  const wantsJsonError =
+    argv.includes('--json') ||
+    argv.some((tok, idx) => tok === '--format' && argv[idx + 1] === 'json');
 
   try {
     const cmd = argv[0] && !argv[0].startsWith('-') ? argv[0] : 'scan';
@@ -52,7 +60,8 @@ export async function runCli(rawArgv: string[]): Promise<number> {
     const flags = new Map<string, string>();
     let checkOpsec = true;
     let dryRun = false;
-    let writeGhSummary = Boolean(process.env["GITHUB_STEP_SUMMARY"]);
+    let jsonFlag = false;
+    let writeGhSummary = Boolean(process.env['GITHUB_STEP_SUMMARY']);
     const positional: string[] = [];
 
     for (let i = 0; i < args.length; i++) {
@@ -69,6 +78,7 @@ export async function runCli(rawArgv: string[]): Promise<number> {
       } else if (BOOL_FLAGS.has(tok)) {
         if (tok === '--no-opsec') checkOpsec = false;
         if (tok === '--dry-run') dryRun = true;
+        if (tok === '--json') jsonFlag = true;
         if (tok === '--github-summary') writeGhSummary = true;
       } else if (tok.startsWith('-')) {
         throw new Error(`Unknown flag "${tok}"`);
@@ -77,12 +87,18 @@ export async function runCli(rawArgv: string[]): Promise<number> {
       }
     }
 
+    if (positional.length > 1) {
+      throw new Error(`Expected at most 1 target path, received ${positional.length}`);
+    }
+
     const target = positional[0] ?? '.';
     const outPath = flags.get('-o') ?? flags.get('--output');
 
     if (cmd === 'fix') {
       const edits = await fixWorkspaceDirectory(target, { dryRun });
-      if (edits.length === 0) {
+      if (jsonFlag) {
+        process.stdout.write(JSON.stringify({ dryRun, edits }, null, 2) + '\n');
+      } else if (edits.length === 0) {
         process.stdout.write('agent-config-guard fix: no auto-fixable MCP JSON issues found.\n');
       } else {
         for (const e of edits) {
@@ -98,7 +114,13 @@ export async function runCli(rawArgv: string[]): Promise<number> {
       const dest = outPath ?? '.agent-guard-baseline.json';
       await mkdir(dirname(dest), { recursive: true });
       await writeFile(dest, JSON.stringify(base, null, 2) + '\n', 'utf8');
-      process.stdout.write(`Wrote baseline with ${base.ignoredFingerprints.length} fingerprint(s) -> ${dest}\n`);
+      if (jsonFlag) {
+        process.stdout.write(
+          JSON.stringify({ output: dest, count: base.ignoredFingerprints.length, baseline: base }, null, 2) + '\n',
+        );
+      } else {
+        process.stdout.write(`Wrote baseline with ${base.ignoredFingerprints.length} fingerprint(s) -> ${dest}\n`);
+      }
       return 0;
     }
 
@@ -108,16 +130,17 @@ export async function runCli(rawArgv: string[]): Promise<number> {
     }
     const failOn = rawFailOn as 'error' | 'warning' | 'note';
 
-    const format = flags.get('--format') ?? 'text';
+    const format = jsonFlag ? 'json' : (flags.get('--format') ?? 'text');
     if (!VALID_FORMATS.has(format)) {
-      throw new Error(`Invalid --format "${format}"; expected text, json, sarif, junit, or github`);
+      throw new Error(`Invalid --format "${format}"; expected text, json, sarif, junit, github, or markdown`);
     }
 
     const sarifOutPath = flags.get('--sarif-out');
     let baseline: GuardBaseline | undefined;
     const basePath = flags.get('--baseline');
     if (basePath) {
-      baseline = JSON.parse(await readFile(basePath, 'utf8')) as GuardBaseline;
+      const rawBaseline: unknown = JSON.parse(await readFile(basePath, 'utf8'));
+      baseline = validateGuardBaseline(rawBaseline);
     }
 
     const res = await scanWorkspaceDirectory(target, { checkOpsec, failOn, baseline });
@@ -151,7 +174,10 @@ export async function runCli(rawArgv: string[]): Promise<number> {
     }
 
     if (writeGhSummary && process.env['GITHUB_STEP_SUMMARY']) {
-      await writeFile(process.env['GITHUB_STEP_SUMMARY'], formatGuardMarkdownReport(res), { encoding: 'utf8', flag: 'a' });
+      await writeFile(process.env['GITHUB_STEP_SUMMARY'], formatGuardMarkdownReport(res), {
+        encoding: 'utf8',
+        flag: 'a',
+      });
     }
     if (outPath) {
       await mkdir(dirname(outPath), { recursive: true });
@@ -162,11 +188,19 @@ export async function runCli(rawArgv: string[]): Promise<number> {
     return res.passed ? 0 : 1;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    process.stderr.write(`agent-config-guard error: ${msg}\n`);
-    return 1;
+    if (wantsJsonError) {
+      process.stdout.write(
+        JSON.stringify({ passed: false, error: msg, scannedFiles: [], findings: [], suppressedCount: 0 }, null, 2) +
+          '\n',
+      );
+    } else {
+      process.stderr.write(`agent-config-guard error: ${msg}\n`);
+    }
+    return 2;
   }
 }
 
+/* v8 ignore next 14 */
 function isDirectCliExecution(metaUrl: string, argv1: string | undefined): boolean {
   if (!argv1) return false;
   try {

@@ -5,12 +5,23 @@ import type { GuardBaseline, GuardScanOptions, GuardScanResult } from './types.j
 
 export const MAX_SCAN_FILE_BYTES = 2 * 1024 * 1024;
 
-const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', 'coverage', '.next', '.svelte-kit', 'vendor']);
+const IGNORED_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  'build',
+  'coverage',
+  '.next',
+  '.svelte-kit',
+  'vendor',
+]);
 
 const AGENT_FILE_NAMES = new Set([
   '.mcp.json',
   'mcp.json',
   'claude_desktop_config.json',
+  'opencode.json',
+  'opencode.jsonc',
   'claude.md',
   'agents.md',
   'gemini.md',
@@ -20,7 +31,7 @@ const AGENT_FILE_NAMES = new Set([
   'skill.md',
 ]);
 
-const AGENT_CONFIG_DIRS = new Set(['.claude', '.codex', '.cursor']);
+const AGENT_CONFIG_DIRS = new Set(['.claude', '.codex', '.cursor', '.windsurf', '.gemini', '.cline']);
 
 export function isTargetAgentFile(relPosixPath: string): boolean {
   const lower = relPosixPath.toLowerCase();
@@ -152,5 +163,25 @@ export function createBaselineFromResult(result: GuardScanResult): GuardBaseline
   return {
     version: 1,
     ignoredFingerprints: unique,
+  };
+}
+
+export function validateGuardBaseline(input: unknown): GuardBaseline {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('Invalid baseline file: expected a JSON object');
+  }
+  const obj = input as Record<string, unknown>;
+  if (obj['version'] !== 1) {
+    throw new Error(`Invalid baseline file: expected version 1, received ${JSON.stringify(obj['version'])}`);
+  }
+  if (
+    !Array.isArray(obj['ignoredFingerprints']) ||
+    !obj['ignoredFingerprints'].every((item) => typeof item === 'string')
+  ) {
+    throw new Error('Invalid baseline file: ignoredFingerprints must be an array of strings');
+  }
+  return {
+    version: 1,
+    ignoredFingerprints: obj['ignoredFingerprints'],
   };
 }

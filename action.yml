@@ -1,5 +1,5 @@
 name: 'Agent Config Guard (MCP & AI Config Security Scanner)'
-description: 'Security, hook-injection, Trojan-Unicode & OPSEC linter for .claude/, .codex/, .cursor/, AGENTS.md & .mcp.json.'
+description: 'Security, hook-injection, Trojan-Unicode & OPSEC linter for .claude/, .codex/, .cursor/, .windsurf/, .gemini/, AGENTS.md & .mcp.json.'
 author: 'vovanmix-oss'
 branding:
   icon: 'lock'
@@ -14,7 +14,7 @@ inputs:
     required: false
     default: 'error'
   format:
-    description: 'Output format: text, github, sarif, junit, or json'
+    description: 'Output format: text, github, sarif, junit, json, or markdown'
     required: false
     default: 'github'
   sarif-output:
