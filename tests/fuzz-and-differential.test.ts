@@ -90,7 +90,7 @@ describe('agent-config-guard — L3 differential fuzzing (jsonc-parser & smol-to
         fc.constant(null),
       ),
       arr: fc.array(tie('node'), { maxLength: 4 }),
-      obj: fc.dictionary(fc.stringMatching(/^[A-Za-z0-9_.-]{1,12}$/), tie('node'), { maxKeys: 4 }),
+      obj: fc.dictionary(fc.stringMatching(/^[A-Za-z0-9_.-]{1,12}$/).filter((k) => k !== '__proto__'), tie('node'), { maxKeys: 4 }),
       node: fc.oneof({ maxDepth: 2 }, tie('prim'), tie('arr'), tie('obj')),
     })).obj;
 
@@ -113,6 +113,12 @@ describe('agent-config-guard — L3 differential fuzzing (jsonc-parser & smol-to
       }),
       { numRuns: 150 },
     );
+
+    // Explicit regression for seed 711796852: our AST projection preserves "__proto__" safely as an own property without mutating prototype!
+    const protoProjected = projectJsoncValue(parseJsoncAst('{"a":{"__proto__":null}}')) as { a: Record<string, unknown> };
+    expect(Object.hasOwn(protoProjected.a, '__proto__')).toBe(true);
+    expect(protoProjected.a['__proto__']).toBeNull();
+    expect(Object.getPrototypeOf(protoProjected.a)).toBe(Object.prototype);
   });
 
   it('rejects RFC 8259 invalid escapes, control chars, and non-JSON numeric literals identically to jsonc-parser', () => {
